@@ -71,6 +71,9 @@ export type DistanceMeasure =
 export type CovarianceType =
   | 'COVARIANCE_TYPE_UNSPECIFIED' | 'FULL' | 'DIAGONAL' | 'SPHERICAL';
 
+export type Factorization =
+  | 'FACTORIZATION_UNSPECIFIED' | 'CHOLESKY' | 'EIGEN_PSEUDO_INVERSE';
+
 export type SVMMulticlassStrategy =
   | 'MULTICLASS_STRATEGY_UNSPECIFIED' | 'ONE_VS_REST' | 'ONE_VS_ONE';
 
@@ -511,6 +514,10 @@ export interface GaussianMixtureClustering {
   covariances: TensorValue;
   covariance_type?: CovarianceType;
   component_labels?: Scalar[];
+  precisions_cholesky?: TensorValue;
+  // _probability_epsilon oneof
+  probability_epsilon?: number;
+  factorization?: Factorization;
 }
 
 export interface SVM {

@@ -31,6 +31,8 @@ import {
   executeNGram, executeStopWordsRemover, executeCountVectorizer,
   executeHashingVectorizer, executeTfIdfTransformer, executeWord2Vec,
 } from './preprocess.js';
+import { upgradeModel } from '../upgrade.js';
+import { OPERATORS } from './operators.js';
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
@@ -102,7 +104,8 @@ export class Engine {
   private resolved: ResolvedModel;
 
   constructor(model: OMLEModel) {
-    this.resolved = resolve(model);
+    // An older MINOR runs as its current-format equivalent (see upgrade.ts).
+    this.resolved = resolve(upgradeModel(model));
   }
 
   run(inputs: InferenceInput): InferenceOutput {
@@ -441,10 +444,9 @@ function executeNode(
     if (!outputData) return;
     outputWidth = 1;
   } else if (node.clustering) {
-    const { labels, distances } = executeClustering(
+    const { labels, scores, numClusters } = executeClustering(
       node.clustering, flatInputs, numSlots, N, resolved);
-    // Publish cluster label and distance as separate outputs
-    publishClusteringOutputs(node, labels, distances, namespace, N);
+    publishClusteringOutputs(node, labels, scores, numClusters, namespace, N);
     return;
   } else if (node.op === 'OrdinalEncoder' || node.op === 'ordinal_encoder' ||
              node.op === 'TargetEncoder' || node.op === 'CountEncoder' ||
@@ -562,13 +564,11 @@ function executeNode(
     executeKNN(node, inputNames, namespace, N, resolved);
     return;
   } else {
-    // Generic operator — pass through first input as-is (placeholder)
-    if (inputNames.length > 0) {
-      const td = namespace.get(inputNames[0]);
-      for (const out of node.outputs ?? []) {
-        if (td) namespace.set(out.name, td);
-      }
-    }
+    const op = OPERATORS[node.op ?? ''];
+    // An operator omle.js does not implement is an error: passing its input
+    // through, as this once did, gave a wrong answer instead of none.
+    if (!op) throw new Error(`${node.domain ?? ''}/${node.op ?? ''} is not implemented in omle.js`);
+    op(node, inputNames, namespace, N, resolved);
     return;
   }
 
@@ -1323,24 +1323,27 @@ function publishNumericOutputs(
   }
 }
 
+// The first output is the assigned cluster, [N]; a second output is the
+// per-cluster scores, [N, numClusters]: distances to each center, or each
+// mixture component's posterior probability.
 function publishClusteringOutputs(
   node: Node,
   labels: Int32Array,
-  distances: Float64Array,
+  scores: Float64Array,
+  numClusters: number,
   namespace: Map<string, TensorData>,
   N: number,
 ) {
   const outputs = node.outputs ?? [];
-  for (const out of outputs) {
-    const role = out.role;
-    if (role === 'PREDICTION' || outputs.indexOf(out) === 0) {
+  outputs.forEach((out, i) => {
+    if (i === 0) {
       const data = new Float64Array(labels.length);
-      for (let i = 0; i < labels.length; i++) data[i] = labels[i];
+      for (let r = 0; r < labels.length; r++) data[r] = labels[r];
       namespace.set(out.name, { dtype: 'FLOAT64', shape: [N], data });
-    } else {
-      namespace.set(out.name, { dtype: 'FLOAT64', shape: [N], data: distances });
+    } else if (i === 1) {
+      namespace.set(out.name, { dtype: 'FLOAT64', shape: [N, numClusters], data: scores });
     }
-  }
+  });
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

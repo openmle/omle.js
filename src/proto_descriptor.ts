@@ -6,6 +6,9 @@
 
 import type { INamespace } from 'protobufjs/light.js';
 
+/** The OMLE format version this schema defines, from omle.proto's header. */
+export const FORMAT_VERSION = "0.2.0";
+
 export const protoDescriptor = {
   "nested": {
     "omle": {
@@ -1766,6 +1769,13 @@ export const protoDescriptor = {
           }
         },
         "GaussianMixtureClustering": {
+          "oneofs": {
+            "_probability_epsilon": {
+              "oneof": [
+                "probability_epsilon"
+              ]
+            }
+          },
           "fields": {
             "weights": {
               "type": "TensorValue",
@@ -1787,6 +1797,21 @@ export const protoDescriptor = {
               "rule": "repeated",
               "type": "Scalar",
               "id": 5
+            },
+            "precisions_cholesky": {
+              "type": "TensorValue",
+              "id": 6
+            },
+            "probability_epsilon": {
+              "type": "double",
+              "id": 7,
+              "options": {
+                "proto3_optional": true
+              }
+            },
+            "factorization": {
+              "type": "Factorization",
+              "id": 8
             }
           },
           "nested": {
@@ -1796,6 +1821,13 @@ export const protoDescriptor = {
                 "FULL": 1,
                 "DIAGONAL": 2,
                 "SPHERICAL": 3
+              }
+            },
+            "Factorization": {
+              "values": {
+                "FACTORIZATION_UNSPECIFIED": 0,
+                "CHOLESKY": 1,
+                "EIGEN_PSEUDO_INVERSE": 2
               }
             }
           }

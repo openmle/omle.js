@@ -1,5 +1,6 @@
 // Core tensor operations and post-transforms used by the reference engine.
 
+import { ppnd16 } from './special.js';
 import type { Tensor, DataType, PostTransform } from '../ir.js';
 
 // ── TensorData — internal engine representation ───────────────────────────────
@@ -175,7 +176,7 @@ export function applyPostTransform(
     case 'PROBIT': {
       // Rational approximation for inverse normal CDF
       const out = new Float64Array(scores.length);
-      for (let i = 0; i < scores.length; i++) out[i] = probitApprox(scores[i]);
+      for (let i = 0; i < scores.length; i++) out[i] = ppnd16(scores[i]);
       return out;
     }
 
@@ -251,18 +252,3 @@ export function matmulBias(
   return out;
 }
 
-// ── Probit approximation ──────────────────────────────────────────────────────
-
-function probitApprox(p: number): number {
-  if (p <= 0) return -Infinity;
-  if (p >= 1) return Infinity;
-  // Beasley-Springer-Moro algorithm approximation
-  const a = [2.515517, 0.802853, 0.010328];
-  const b = [1.432788, 0.189269, 0.001308];
-  const sign = p < 0.5 ? -1 : 1;
-  const q = Math.min(p, 1 - p);
-  const t = Math.sqrt(-2 * Math.log(q));
-  const num = a[0] + a[1] * t + a[2] * t * t;
-  const den = 1 + b[0] * t + b[1] * t * t + b[2] * t * t * t;
-  return sign * (t - num / den);
-}
