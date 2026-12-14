@@ -852,6 +852,36 @@ export function executeBucketizer(
   publishMatrix(node, out, N, cols, namespace);
 }
 
+/**
+ * PolynomialFeatures' terms without a powers attribute, as exponent vectors:
+ * the constant once if includeBias, then for each degree d from
+ * max(1, minDegree) to maxDegree every multiset of d input columns (every set
+ * if interactionOnly) as a sorted index tuple, in lexicographic order —
+ * scikit-learn's order: [1, x0, x1, x0², x0·x1, x1²] for two columns.
+ */
+export function polynomialPowers(
+  nf: number, minDegree: number, maxDegree: number, interactionOnly: boolean, includeBias: boolean,
+): number[][] {
+  const out: number[][] = [];
+  if (includeBias) out.push(new Array<number>(nf).fill(0));
+  const idx: number[] = [];
+  const gen = (first: number, remain: number): void => {
+    if (remain === 0) {
+      const e = new Array<number>(nf).fill(0);
+      for (const f of idx) e[f]! += 1;
+      out.push(e);
+      return;
+    }
+    for (let f = first; f < nf; f++) {
+      idx.push(f);
+      gen(interactionOnly ? f + 1 : f, remain - 1);
+      idx.pop();
+    }
+  };
+  for (let d = Math.max(1, minDegree); d <= maxDegree; d++) gen(0, d);
+  return out;
+}
+
 export function executePolynomialFeatures(
   node: Node,
   inputNames: string[],
@@ -859,19 +889,31 @@ export function executePolynomialFeatures(
   N: number,
   resolved: ResolvedModel,
 ): void {
-  const powersAttr = getAttr(node, 'powers');
-  if (!powersAttr) return;
-
-  const powersTd = getTensorData(powersAttr, resolved);
-  if (!powersTd) return;
-
   const { data: inData, cols: inCols } = getMatrixInput(inputNames, namespace, N);
 
-  // powers shape: [n_output_features, n_input_features]
-  const powersShape = powersTd.shape ?? [];
-  const nOut = powersShape[0] ?? 0;
-  const nIn = powersShape[1] ?? inCols;
-  const powers = powersTd.data as Float64Array;
+  // powers [K, F] when present; otherwise scikit-learn's terms in its order.
+  const powersAttr = getAttr(node, 'powers');
+  const powersTd = powersAttr ? getTensorData(powersAttr, resolved) : null;
+  let powers: ArrayLike<number>;
+  let nOut: number;
+  let nIn: number;
+  if (powersTd) {
+    const powersShape = powersTd.shape ?? [];
+    nOut = powersShape[0] ?? 0;
+    nIn = powersShape[1] ?? inCols;
+    powers = powersTd.data as Float64Array;
+  } else {
+    const generated = polynomialPowers(
+      inCols,
+      Number(getAttr(node, 'min_degree')?.i ?? 0),
+      Number(getAttr(node, 'max_degree')?.i ?? 2),
+      getAttr(node, 'interaction_only')?.b ?? false,
+      getAttr(node, 'include_bias')?.b ?? true,
+    );
+    nOut = generated.length;
+    nIn = inCols;
+    powers = generated.flat();
+  }
 
   const out = new Float64Array(N * nOut);
   for (let row = 0; row < N; row++) {

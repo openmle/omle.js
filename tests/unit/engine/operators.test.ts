@@ -91,6 +91,27 @@ describe('omle.core', () => {
 });
 
 describe('omle.feature', () => {
+  test("PolynomialFeatures without powers: scikit-learn's terms and order, the constant once", () => {
+    const x = f64([1, 3], [2, 3, 5]);
+    const cases: [number, number, boolean, boolean, number[]][] = [
+      [0, 2, true, false, [1, 2, 3, 5, 4, 6, 10, 9, 15, 25]],
+      [1, 3, false, false, [2, 3, 5, 4, 6, 10, 9, 15, 25, 8, 12, 20, 18, 30, 50, 27, 45, 75, 125]],
+      [2, 3, true, true, [1, 6, 10, 15, 30]],
+      [2, 2, true, false, [1, 4, 6, 10, 9, 15, 25]],
+    ];
+    for (const [min, max, bias, inter, expected] of cases) {
+      const o = run('PolynomialFeatures', { x }, [
+        { name: 'min_degree', i: min }, { name: 'max_degree', i: max },
+        { name: 'include_bias', b: bias }, { name: 'interaction_only', b: inter }]);
+      expect(vals(o)).toEqual(expected);
+      expect(o['y']!.shape).toEqual([1, expected.length]);
+    }
+  });
+
+  test('PolynomialFeatures with powers', () =>
+    expect(vals(run('PolynomialFeatures', { x: f64([1, 2], [2, 3]) },
+                    [{ name: 'powers', ...tensor([3, 2], [0, 0, 2, 1, 0, 3]) }]))).toEqual([1, 12, 27]));
+
   test('Discretizer: intervals per column, default and missing values', () => {
     const o = run('Discretizer', { a: f64([4], [0, 1, 5, NaN]), b: f64([4], [0, 1, 2, 3]) }, [
       { name: 'bin_left', ...tensor([3], [0, 1, 0]) }, { name: 'bin_right', ...tensor([3], [1, 5, 2]) },

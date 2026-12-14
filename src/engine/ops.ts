@@ -1,6 +1,6 @@
 // Core tensor operations and post-transforms used by the reference engine.
 
-import { ppnd16 } from './special.js';
+import { erfc } from './special.js';
 import type { Tensor, DataType, PostTransform } from '../ir.js';
 
 // ── TensorData — internal engine representation ───────────────────────────────
@@ -164,19 +164,18 @@ export function applyPostTransform(
       return out;
     }
 
+    // LOGIT, PROBIT, CLOGLOG, CAUCHIT and LOGLOG apply the inverse of the
+    // link they name: LOGIT is the sigmoid.
     case 'LOGIT': {
       const out = new Float64Array(scores.length);
-      for (let i = 0; i < scores.length; i++) {
-        const p = scores[i];
-        out[i] = Math.log(p / (1 - p));
-      }
+      for (let i = 0; i < scores.length; i++) out[i] = 1 / (1 + Math.exp(-scores[i]));
       return out;
     }
 
     case 'PROBIT': {
-      // Rational approximation for inverse normal CDF
+      // The standard normal CDF, erfc(-x / sqrt(2)) / 2.
       const out = new Float64Array(scores.length);
-      for (let i = 0; i < scores.length; i++) out[i] = ppnd16(scores[i]);
+      for (let i = 0; i < scores.length; i++) out[i] = 0.5 * erfc(-scores[i] * Math.SQRT1_2);
       return out;
     }
 
@@ -251,4 +250,3 @@ export function matmulBias(
   }
   return out;
 }
-

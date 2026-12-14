@@ -72,12 +72,16 @@ describe('applyPostTransform', () => {
     expectClose(out, [1, Math.E, 1 / Math.E], 1e-10);
   });
 
-  test('LOGIT is inverse of sigmoid', () => {
-    // logit(sigmoid(x)) ≈ x
-    const x = f64(0, 1, -1, 2, -2);
-    const sigX = applyPostTransform(x, 'SIGMOID', 1);
-    const back = applyPostTransform(sigX, 'LOGIT', 1);
-    expectClose(back, Array.from(x), 1e-8);
+  test('LOGIT and PROBIT apply the inverse of their link', () => {
+    expectClose(applyPostTransform(f64(0.5, -2), 'LOGIT', 1), [0.6224593312018546, 0.11920292202211755], 1e-15);
+    // scipy.stats.norm.cdf
+    const p = applyPostTransform(f64(-1.5, 1.959963984540054, -9), 'PROBIT', 1);
+    expectClose(p.subarray(0, 2), [0.06680720126885806, 0.975], 1e-15);
+    expect(Math.abs(p[2]! / 1.1285884059538324e-19 - 1)).toBeLessThan(1e-14);
+  });
+
+  test('CAUCHIT maps 2 to atan(2)/pi + 1/2', () => {
+    expectClose(applyPostTransform(f64(2), 'CAUCHIT', 1), [0.8524163823495667], 1e-15);
   });
 
   test('CLOGLOG maps 0 → ~0.632 (1 - 1/e)', () => {
