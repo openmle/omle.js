@@ -6,7 +6,7 @@
 import type { Attribute, Node } from '../ir.js';
 import type { ResolvedModel } from '../resolve.js';
 import type { TensorData } from './ops.js';
-import { tensorCols, tensorToData } from './ops.js';
+import { tensorCols, tensorToData, sparseToData } from './ops.js';
 import { murmur3Hash } from './preprocess.js';
 
 type NS = Map<string, TensorData>;
@@ -38,6 +38,7 @@ function tensorOf(a: Attribute | undefined, resolved: ResolvedModel): TensorData
   if (a.tensor_ref) {
     const e = resolved.tensorIndex.get(a.tensor_ref.id);
     if (e?.dense) return tensorToData(e.dense);
+    if (e?.sparse) return sparseToData(e.sparse);
   }
   return null;
 }

@@ -2,7 +2,7 @@
 
 import { describe, test, expect } from 'vitest';
 import { executeNeuralNetwork } from '../../../src/engine/nn.js';
-import type { NeuralNetwork } from '../../../src/ir.js';
+import type { NeuralNetwork, TensorValue } from '../../../src/ir.js';
 import type { ResolvedModel } from '../../../src/resolve.js';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -16,7 +16,7 @@ function f64(...values: number[]): Float64Array {
 }
 
 /** Inline TensorValue for layer weights/biases. */
-function tv(data: number[], shape: number[]) {
+function tv(data: number[], shape: number[]): TensorValue {
   return { tensor: { type: { dtype: 'FLOAT64', shape }, float64_data: data } };
 }
 
@@ -85,6 +85,7 @@ describe('executeNeuralNetwork — single layer', () => {
     const nn: NeuralNetwork = {
       layers: [{
         weights: tv([1, 2], [1, 2]),  // W = [[1, 2]]
+        activation: 'IDENTITY',
         // no bias field
       }],
     };

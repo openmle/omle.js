@@ -1,7 +1,7 @@
 // Core tensor operations and post-transforms used by the reference engine.
 
 import { erfc } from './special.js';
-import type { Tensor, DataType, PostTransform } from '../ir.js';
+import type { Tensor, DataType, PostTransform, SparseTensor } from '../ir.js';
 
 // ── TensorData — internal engine representation ───────────────────────────────
 
@@ -249,4 +249,21 @@ export function matmulBias(
     }
   }
   return out;
+}
+
+/** A sparse (CSR) constant as a dense [N, D] float64 tensor: its type gives
+ *  the shape, and an unstored cell is the default value (0 when unset). */
+export function sparseToData(sparse: SparseTensor): TensorData | null {
+  const csr = sparse.csr;
+  const shape = (sparse.type?.shape ?? []).map(Number);
+  if (!csr || shape.length !== 2) return null;
+  const [rows, cols] = shape as [number, number];
+  const values = (csr.float64_data ?? csr.float32_data ?? csr.int64_data ?? csr.int32_data ?? []).map(Number);
+  const d = sparse.default_value;
+  const fill = Number(d?.double_value ?? d?.float_value ?? d?.int_value ?? 0);
+  const data = new Float64Array(rows * cols).fill(fill);
+  for (let r = 0; r < rows; r++)
+    for (let k = Number(csr.indptr[r]); k < Number(csr.indptr[r + 1]); k++)
+      data[r * cols + Number(csr.indices[k])] = values[k]!;
+  return { dtype: 'FLOAT64', shape: [rows, cols], data };
 }

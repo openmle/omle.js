@@ -134,7 +134,8 @@ function compareTensors(
   let maxAbsErr = 0, maxRelErr = 0, pass = true;
   for (let i = 0; i < a.length; i++) {
     const ai = Number(a[i]), ei = Number(e[i]);
-    if (isNaN(ai) || isNaN(ei)) { pass = false; continue; }
+    // A missing value matches only a missing value.
+    if (isNaN(ai) || isNaN(ei)) { if (isNaN(ai) !== isNaN(ei)) pass = false; continue; }
     const absErr = Math.abs(ai - ei);
     const relErr = Math.abs(ei) > 0 ? absErr / Math.abs(ei) : absErr;
     if (absErr > maxAbsErr) maxAbsErr = absErr;

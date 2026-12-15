@@ -2,7 +2,7 @@
 
 import type { Node, Attribute } from '../ir.js';
 import type { TensorData } from './ops.js';
-import { tensorToData, tensorCols } from './ops.js';
+import { tensorToData, tensorCols, sparseToData } from './ops.js';
 import { evalExpr, unaryFunction } from './functions.js';
 import { npInterp, ppnd16 } from './special.js';
 import type { ResolvedModel } from '../resolve.js';
@@ -22,6 +22,7 @@ function getTensorData(
   if (attr.tensor_ref) {
     const entry = resolved.tensorIndex.get(attr.tensor_ref.id);
     if (entry?.dense) return tensorToData(entry.dense);
+    if (entry?.sparse) return sparseToData(entry.sparse);
   }
   return null;
 }
@@ -541,6 +542,24 @@ export function executeDerive(
     }
   }
 
+  // A matrix first input [N, F]: the expression is evaluated once per column,
+  // that input standing for the column (as omle-runtime's Derive does).
+  const first = inputNames.length ? namespace.get(inputNames[0]!) : undefined;
+  const firstCols = first && first.shape.length >= 2 ? first.shape.slice(1).reduce((a, b) => a * b, 1) : 1;
+  if (first && firstCols > 1 && first.dtype !== 'STRING') {
+    const src = first.data as ArrayLike<number>;
+    const out = new Float64Array(N * firstCols);
+    for (let c = 0; c < firstCols; c++) {
+      const column = new Float64Array(N);
+      for (let r = 0; r < N; r++) column[r] = Number(src[r * firstCols + c]);
+      const scope = new Map(namespace);
+      scope.set(inputNames[0]!, { dtype: 'FLOAT64', shape: [N], data: column });
+      for (let r = 0; r < N; r++) out[r * firstCols + c] = Number(evalExpr(expr, r, scope));
+    }
+    publishMatrix(node, out, N, firstCols, namespace);
+    return;
+  }
+
   // General case: evaluate expression per row → single-column output
   const vals: (number | string)[] = new Array(N);
   for (let row = 0; row < N; row++) vals[row] = evalExpr(expr, row, namespace);
@@ -1032,6 +1051,68 @@ export function executeQuantileTransformer(
   publishMatrix(node, out, N, cols, namespace);
 }
 
+/**
+ * scipy's BSpline evaluation of the k+1 basis functions non-zero at x (its
+ * find_interval and _deBoor_D), derivative order nu in {0, 1}. Returns the
+ * interval l (h[a] is basis function l - k + a), or -1 outside [t[k], t[n]]
+ * without extrapolation.
+ */
+function bsplineNonzero(t: ArrayLike<number>, nT: number, k: number, x: number,
+                        extrapolate: boolean, nu: number, h: Float64Array): number {
+  const n = nT - k - 1;
+  if (!(x >= t[k]! && x <= t[n]!) && !extrapolate) return -1;
+  let l = k;
+  while (l < n - 1 && x >= t[l + 1]!) l++;
+  const hh = new Float64Array(k + 1);
+  h[0] = 1;
+  for (let j = 1; j <= k - nu; j++) {
+    hh.set(h.subarray(0, j));
+    h[0] = 0;
+    for (let m = 1; m <= j; m++) {
+      const xb = t[l + m]!, xa = t[l + m - j]!;
+      if (xb === xa) { h[m] = 0; continue; }
+      const w = hh[m - 1]! / (xb - xa);
+      h[m - 1]! += w * (xb - x);
+      h[m] = w * (x - xa);
+    }
+  }
+  for (let j = k - nu + 1; j <= k; j++) {
+    hh.set(h.subarray(0, j));
+    h[0] = 0;
+    for (let m = 1; m <= j; m++) {
+      const xb = t[l + m]!, xa = t[l + m - j]!;
+      if (xb === xa) { h[m] = 0; continue; }
+      const w = j * hh[m - 1]! / (xb - xa);
+      h[m - 1]! -= w;
+      h[m] = w;
+    }
+  }
+  return l;
+}
+
+function bsplineAll(t: ArrayLike<number>, nT: number, k: number, x: number,
+                    extrapolate: boolean, nu: number, nBasis: number): Float64Array {
+  const out = new Float64Array(nBasis);
+  const h = new Float64Array(k + 1);
+  const l = bsplineNonzero(t, nT, k, x, extrapolate, nu, h);
+  if (l < 0) return out.fill(NaN);
+  for (let a = 0; a <= k; a++) {
+    const b = l - k + a;
+    if (b >= 0 && b < nBasis) out[b] = h[a]!;
+  }
+  return out;
+}
+
+/**
+ * scikit-learn's SplineTransformer.transform (as omle-runtime's): inside
+ * [t[degree], t[-degree-1]] the splines; outside, "constant" sets the first
+ * (last) degree columns to their boundary values, "linear" continues them
+ * along their boundary derivative (degree + 1 of them for degree <= 1),
+ * "continue" extends the end polynomials, "periodic" wraps x (its first
+ * degree splines absorbing the wrapped ones), "error" gives null. A missing x
+ * gives null, or zeros with handle_missing = "zeros"; include_bias = false
+ * drops each feature's last spline.
+ */
 export function executeSplineTransformer(
   node: Node,
   inputNames: string[],
@@ -1040,49 +1121,63 @@ export function executeSplineTransformer(
   resolved: ResolvedModel,
 ): void {
   const knotsTd = getTensorData(getAttr(node, 'knots'), resolved);
-  const degree = getAttr(node, 'degree')?.i ?? 3;
+  const degree = Number(getAttr(node, 'degree')?.i ?? 3);
   const includeBias = getAttr(node, 'include_bias')?.b ?? true;
-  const extrapolation = getAttr(node, 'extrapolation')?.s ?? 'constant';
-  if (!knotsTd) return;
+  const mode = getAttr(node, 'extrapolation')?.s ?? 'constant';
+  const zeros = getAttr(node, 'handle_missing')?.s === 'zeros';
+  if (!knotsTd) throw new Error('SplineTransformer: knots are required');
+  if (!['constant', 'linear', 'continue', 'periodic', 'error'].includes(mode))
+    throw new Error(`SplineTransformer: unknown extrapolation '${mode}'`);
 
-  // knots shape: [n_aug_knots, n_features]
-  const knotsShape = knotsTd.shape ?? [];
-  const nAugKnots = knotsShape[0] ?? 0;
-  const nFeaturesKnots = knotsShape[1] ?? 1;
+  const nT = knotsTd.shape?.[0] ?? 0;
+  const nFeaturesKnots = knotsTd.shape?.[1] ?? 1;
   const knotsData = knotsTd.data as Float64Array;
-
-  const nSplines = nAugKnots - degree - 1;  // per feature
-  const nSplineOut = includeBias ? nSplines : nSplines - 1;
+  const n = nT - degree - 1;
+  const periodic = mode === 'periodic';
+  const nSplines = periodic ? n - degree : n;
+  const nOut = includeBias ? nSplines : nSplines - 1;
 
   const { data: inData, cols } = getMatrixInput(inputNames, namespace, N);
-  const outCols = nSplineOut * Math.min(cols, nFeaturesKnots);
+  const nf = Math.min(cols, nFeaturesKnots);
+  const outCols = nOut * nf;
   const out = new Float64Array(N * outCols);
 
-  for (let fi = 0; fi < cols && fi < nFeaturesKnots; fi++) {
-    // Extract knot vector for feature fi: column fi of knots matrix
-    const t = new Float64Array(nAugKnots);
-    for (let k = 0; k < nAugKnots; k++) {
-      t[k] = knotsData[k * nFeaturesKnots + fi];
-    }
-
-    const tMin = t[0], tMax = t[nAugKnots - 1];
-    const outOffset = fi * nSplineOut;
+  for (let fi = 0; fi < nf; fi++) {
+    const t = new Float64Array(nT);
+    for (let q = 0; q < nT; q++) t[q] = knotsData[q * nFeaturesKnots + fi]!;
+    const xmin = t[degree]!, xmax = t[n]!;
+    const fMin = bsplineAll(t, nT, degree, xmin, true, 0, n);
+    const fMax = bsplineAll(t, nT, degree, xmax, true, 0, n);
+    const fpMin = degree >= 1 ? bsplineAll(t, nT, degree, xmin, true, 1, n) : new Float64Array(n);
+    const fpMax = degree >= 1 ? bsplineAll(t, nT, degree, xmax, true, 1, n) : new Float64Array(n);
 
     for (let row = 0; row < N; row++) {
-      let x = inData[row * cols + fi];
-
-      // Handle extrapolation
-      if (extrapolation === 'constant') {
-        x = Math.max(tMin, Math.min(tMax, x));
+      let x = inData[row * cols + fi]!;
+      const spl = new Float64Array(nSplines);
+      if (Number.isNaN(x)) {
+        if (!zeros) spl.fill(NaN);
+      } else if (mode === 'continue' || mode === 'error' || periodic) {
+        if (periodic) {
+          const period = xmax - xmin;
+          x = period > 0 ? xmin + ((((x - xmin) % period) + period) % period) : 0;
+        }
+        const basis = bsplineAll(t, nT, degree, x, mode !== 'error', 0, n);
+        for (let b = 0; b < n; b++) spl[b < nSplines ? b : b - nSplines]! += basis[b]!;
+      } else if (x >= xmin && x <= xmax) {
+        spl.set(bsplineAll(t, nT, degree, x, true, 0, n).subarray(0, nSplines));
+      } else if (mode === 'constant') {
+        for (let j = 0; j < degree && j < nSplines; j++) {
+          if (x < xmin) spl[j] = fMin[j]!;
+          else spl[nSplines - degree + j] = fMax[nSplines - degree + j]!;
+        }
+      } else {
+        const dd = degree <= 1 ? degree + 1 : degree;
+        for (let j = 0; j < dd && j < nSplines; j++) {
+          if (x < xmin) spl[j] = fMin[j]! + (x - xmin) * fpMin[j]!;
+          else { const q = nSplines - 1 - j; spl[q] = fMax[q]! + (x - xmax) * fpMax[q]!; }
+        }
       }
-
-      // Cox-de Boor recursion: compute all B-splines at once
-      const basis = bsplineBasis(x, t, nAugKnots, degree, nSplines);
-
-      const splineStart = includeBias ? 0 : 1;
-      for (let si = 0; si < nSplineOut; si++) {
-        out[row * outCols + outOffset + si] = basis[splineStart + si];
-      }
+      for (let b = 0; b < nOut; b++) out[row * outCols + fi * nOut + b] = spl[b]!;
     }
   }
   publishMatrix(node, out, N, outCols, namespace);
@@ -1107,6 +1202,13 @@ export function executeNormContinuous(
   const { data: inData, cols } = getMatrixInput(inputNames, namespace, N);
   const nFeatures = offsets.length > 1 ? offsets.length - 1 : 1;
   const out = new Float64Array(N * nFeatures);
+  // The spec's default is as_is: extrapolate along the end segments.
+  const treatment = getAttr(node, 'outlier_treatment')?.s ?? 'as_is';
+  const missAttr = getAttr(node, 'map_missing_to');
+  const miss = missAttr?.f64 ?? missAttr?.f32 ?? missAttr?.i ?? NaN;
+  // y on the segment [lo, lo + 1], extended past its ends for as_is.
+  const onSegment = (lo: number, x: number): number =>
+    norm[lo] + (x - orig[lo]) / (orig[lo + 1] - orig[lo]) * (norm[lo + 1] - norm[lo]);
 
   for (let fi = 0; fi < nFeatures; fi++) {
     const start = offsets[fi] ?? 0;
@@ -1115,19 +1217,26 @@ export function executeNormContinuous(
     for (let row = 0; row < N; row++) {
       const x = inData[row * cols + inCol];
       let y: number;
-      if (x <= orig[start]) {
+      if (Number.isNaN(x)) {
+        y = miss;
+      } else if (end - start === 0) {
+        y = x;
+      } else if (end - start === 1) {
         y = norm[start];
-      } else if (x >= orig[end - 1]) {
-        y = norm[end - 1];
+      } else if (x < orig[start] || x > orig[end - 1]) {
+        // Only a value strictly beyond an end breakpoint is an outlier.
+        const below = x < orig[start];
+        if (treatment === 'as_extreme_values') y = norm[below ? start : end - 1];
+        else if (treatment === 'as_missing_values') y = miss;
+        else y = onSegment(below ? start : end - 2, x);
       } else {
-        // Binary search for the interval
+        // Binary search for the segment holding x
         let lo = start, hi = end - 2;
         while (lo < hi) {
           const mid = (lo + hi) >> 1;
           if (orig[mid + 1] <= x) lo = mid + 1; else hi = mid;
         }
-        const t = (x - orig[lo]) / (orig[lo + 1] - orig[lo]);
-        y = norm[lo] + t * (norm[lo + 1] - norm[lo]);
+        y = onSegment(lo, x);
       }
       out[row * nFeatures + fi] = y;
     }
@@ -1142,9 +1251,27 @@ export function executeWeightedSum(
   N: number,
   resolved: ResolvedModel,
 ): void {
-  const weightsTd = getTensorData(getAttr(node, 'weights'), resolved);
-  if (!weightsTd) return;
-  const weights = weightsTd.data as Float64Array;
+  // weights: a tensor, or a float list (as omle-runtime reads it).
+  const weightsAttr = getAttr(node, 'weights');
+  const weightsTd = getTensorData(weightsAttr, resolved);
+  const weights: ArrayLike<number> = weightsTd ? (weightsTd.data as Float64Array)
+    : (weightsAttr?.float64s ?? weightsAttr?.float32s ?? []).map(Number);
+  // Several inputs of one shape: their weighted sum, element by element.
+  if (inputNames.length > 1) {
+    const ins = inputNames.map(n => namespace.get(n));
+    const first = ins[0];
+    if (!first) return;
+    const width = first.shape.length >= 2 ? first.shape.slice(1).reduce((x, y) => x * y, 1) : 1;
+    const sum = new Float64Array(N * width);
+    ins.forEach((t, k) => {
+      const d = t!.data as ArrayLike<number>;
+      const w = weights[k] ?? 1;
+      for (let i = 0; i < N * width; i++) sum[i] = sum[i]! + w * Number(d[i]);
+    });
+    publishMatrix(node, sum, N, width, namespace);
+    return;
+  }
+  if (!weightsTd && !weights.length) return;
   const { data: inData, cols } = getMatrixInput(inputNames, namespace, N);
   const out = new Float64Array(N * cols);
   for (let row = 0; row < N; row++) {
@@ -1164,6 +1291,9 @@ export function executeImputer(
 ): void {
   const fillTd = getTensorData(getAttr(node, 'fill_tensor'), resolved);
   const fills = fillTd ? fillTd.data : new Float64Array(0);
+  // The spec's other form: one scalar fill_value for every column.
+  const fillAttr = getAttr(node, 'fill_value');
+  const fillValue = Number(fillAttr?.f64 ?? fillAttr?.f32 ?? fillAttr?.i ?? 0);
 
   // One wide [N, F] matrix whether the features arrive as a single tensor or
   // as F separate single-column inputs.
@@ -1179,7 +1309,7 @@ export function executeImputer(
   for (let row = 0; row < N; row++) {
     for (let c = 0; c < cols; c++) {
       const v = data[row * cols + c];
-      out[row * cols + c] = isNaN(v) ? Number(fills[c] ?? 0) : v;
+      out[row * cols + c] = isNaN(v) ? Number(fills[c] ?? fillValue) : v;
     }
   }
   publishMatrix(node, out, N, cols, namespace);
@@ -1218,32 +1348,6 @@ export function executePCA(
   publishMatrix(node, out, N, k, namespace);
 }
 
-function bsplineBasis(x: number, t: Float64Array, n: number, degree: number, nSplines: number): Float64Array {
-  // Cox-de Boor algorithm: compute all B-spline basis values at x
-  const b = new Float64Array(n);
-
-  // Degree 0: indicator functions
-  for (let i = 0; i < n - 1; i++) {
-    b[i] = (x >= t[i] && x < t[i + 1]) ? 1 : 0;
-  }
-  // Handle right boundary: last spline should be 1 at t[-1]
-  if (x === t[n - 1]) b[n - degree - 2] = 1;
-
-  // Build up degrees 1..degree
-  for (let d = 1; d <= degree; d++) {
-    for (let i = 0; i < n - d - 1; i++) {
-      const left = t[i + d] - t[i] > 0
-        ? ((x - t[i]) / (t[i + d] - t[i])) * b[i]
-        : 0;
-      const right = t[i + d + 1] - t[i + 1] > 0
-        ? ((t[i + d + 1] - x) / (t[i + d + 1] - t[i + 1])) * b[i + 1]
-        : 0;
-      b[i] = left + right;
-    }
-  }
-
-  return b.slice(0, nSplines);
-}
 
 // ── TruncatedSVD ──────────────────────────────────────────────────────────────
 

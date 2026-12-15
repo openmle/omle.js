@@ -13,6 +13,25 @@ export function executeSVM(
   N: number,
   resolved: ResolvedModel,
 ): Float64Array {
+  const out = executeSVMScores(svm, flatInputs, numFeatures, N, resolved) as
+    Float64Array & { labels?: Float64Array; rawScores?: boolean };
+  // A binary classifier without Platt parameters (LinearSVC, SVC without
+  // probability) gives its decision value: the label is d >= 0, as in
+  // scikit-learn and omle-runtime, and the second output is d itself.
+  if (svm.task_type === 'BINARY' && out.length === N && !out.labels) {
+    out.labels = out.map(d => (d >= 0 ? 1 : 0));
+    out.rawScores = true;
+  }
+  return out;
+}
+
+function executeSVMScores(
+  svm: SVM,
+  flatInputs: Float64Array,
+  numFeatures: number,
+  N: number,
+  resolved: ResolvedModel,
+): Float64Array {
   const { tensorIndex } = resolved;
 
   if (svm.linear) {
@@ -78,18 +97,21 @@ function executeKernelSVM(
   const probBTensor = k.prob_b ? resolveTensorValue(k.prob_b, tensorIndex) : null;
   const nSupport = k.n_support ?? [];
 
-  // Multiclass OVO Platt path (mirrors C++ predict_kernel_svm_multiclass).
-  // Triggered when n_support covers 3+ classes and Platt params are present.
-  if (nSupport.length > 2 && probATensor && probBTensor) {
-    const probA = tensorToData(probATensor).data as Float64Array;
-    const probB = tensorToData(probBTensor).data as Float64Array;
+  // One-vs-one over K > 2 classes, as libsvm and scikit-learn's SVC compute
+  // it (mirrors omle-runtime's predict_kernel_svm_ovo). The label is the vote
+  // (d > 0 votes for the first class of the pair), a tie to the smaller class;
+  // the scores are the Platt-coupled probabilities, or without Platt
+  // parameters scikit-learn's one-vs-rest decision_function.
+  if (nSupport.length > 2) {
+    const probA = probATensor ? tensorToData(probATensor).data as Float64Array : null;
+    const probB = probBTensor ? tensorToData(probBTensor).data as Float64Array : null;
     const nClasses = nSupport.length;
-
-    // sv_start[c] = index of first SV belonging to class c
     const svStart = new Int32Array(nClasses);
     for (let c = 1; c < nClasses; c++) svStart[c] = svStart[c - 1] + nSupport[c - 1];
 
-    const result = new Float64Array(N * nClasses);
+    const result = new Float64Array(N * nClasses) as Float64Array & { labels?: Float64Array };
+    const labels = new Float64Array(N);
+    const nPairs = (nClasses * (nClasses - 1)) / 2;
     for (let row = 0; row < N; row++) {
       const kernelVals = new Float64Array(totalSV);
       for (let s = 0; s < totalSV; s++) {
@@ -99,11 +121,9 @@ function executeKernelSVM(
           kernelType, gamma, degree, coef0,
         );
       }
-
-      // Compute K*(K-1)/2 pairwise decision values using libsvm OVO dual-coef layout.
-      // For pair (ci, cj): dc_ci = dual[(cj-1)*nsv + svStart[ci]], dc_cj = dual[ci*nsv + svStart[cj]]
-      const nPairs = (nClasses * (nClasses - 1)) / 2;
       const pairProbs = new Float64Array(nPairs);
+      const votes = new Float64Array(nClasses), ovrVotes = new Float64Array(nClasses);
+      const conf = new Float64Array(nClasses);
       let pairIdx = 0;
       for (let ci = 0; ci < nClasses; ci++) {
         for (let cj = ci + 1; cj < nClasses; cj++) {
@@ -112,21 +132,31 @@ function executeKernelSVM(
           for (let ki = 0; ki < nSupport[ci]; ki++) d += dual[dciBase + ki] * kernelVals[svStart[ci] + ki];
           const dcjBase = ci * totalSV + svStart[cj];
           for (let ki = 0; ki < nSupport[cj]; ki++) d += dual[dcjBase + ki] * kernelVals[svStart[cj] + ki];
-
-          // Platt: rij = platt_sigmoid(d, A, B) = 1/(1+exp(A*d+B)) — NOT negated for multiclass
-          const fApB = probA[pairIdx] * d + probB[pairIdx];
-          let rij = fApB >= 0
-            ? Math.exp(-fApB) / (1 + Math.exp(-fApB))
-            : 1 / (1 + Math.exp(fApB));
-          rij = Math.min(Math.max(rij, 1e-7), 1 - 1e-7);
-          pairProbs[pairIdx] = rij;
+          votes[d > 0 ? ci : cj] += 1;
+          ovrVotes[d < 0 ? cj : ci] += 1;
+          conf[ci] += d;
+          conf[cj] -= d;
+          if (probA && probB) {
+            // rij = 1/(1+exp(A*d+B)), not negated for multiclass
+            const fApB = probA[pairIdx] * d + probB[pairIdx];
+            const rij = fApB >= 0 ? Math.exp(-fApB) / (1 + Math.exp(-fApB)) : 1 / (1 + Math.exp(fApB));
+            pairProbs[pairIdx] = Math.min(Math.max(rij, 1e-7), 1 - 1e-7);
+          }
           pairIdx++;
         }
       }
-
-      const prob = wuCoupling(pairProbs, nClasses, 100);
-      for (let c = 0; c < nClasses; c++) result[row * nClasses + c] = prob[c];
+      let best = 0;
+      for (let c = 1; c < nClasses; c++) if (votes[c] > votes[best]) best = c;
+      labels[row] = best;
+      if (probA && probB) {
+        const prob = wuCoupling(pairProbs, nClasses, 100);
+        for (let c = 0; c < nClasses; c++) result[row * nClasses + c] = prob[c];
+      } else {
+        for (let c = 0; c < nClasses; c++)
+          result[row * nClasses + c] = ovrVotes[c] + conf[c] / (3 * (Math.abs(conf[c]) + 1));
+      }
     }
+    result.labels = labels;
     return result;
   }
 
