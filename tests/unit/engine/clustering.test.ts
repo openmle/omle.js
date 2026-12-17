@@ -2,7 +2,7 @@
 
 import { describe, test, expect } from 'vitest';
 import { executeClustering } from '../../../src/engine/clustering.js';
-import type { Clustering } from '../../../src/ir.js';
+import type { Clustering, DistanceMeasure, TensorValue } from '../../../src/ir.js';
 import type { ResolvedModel } from '../../../src/resolve.js';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -15,7 +15,7 @@ function f64(...values: number[]): Float64Array {
   return new Float64Array(values);
 }
 
-function tv(data: number[], shape: number[]) {
+function tv(data: number[], shape: number[]): TensorValue {
   return { tensor: { type: { dtype: 'FLOAT64', shape }, float64_data: data } };
 }
 
@@ -59,7 +59,7 @@ describe('executeClustering — PrototypeClustering EUCLIDEAN', () => {
 
 describe('executeClustering — PrototypeClustering distance measures', () => {
   // center0=[0,0], center1=[3,4]
-  function clusteringWith(measure: string): Clustering {
+  function clusteringWith(measure: DistanceMeasure): Clustering {
     return {
       prototype: {
         centers: tv([0, 0,  3, 4], [2, 2]),

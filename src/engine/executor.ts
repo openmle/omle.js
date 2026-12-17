@@ -4,12 +4,12 @@
 // Supports: Tree, TreeEnsemble, Linear, NeuralNetwork, NaiveBayes, Clustering, SVM,
 //           and CompositeNode (via recursive execution).
 
-import type { OMLEModel, Node, Tensor, VerificationCase, TensorRef } from '../ir.js';
+import type { OMLEModel, Node, Tensor, VerificationCase, TensorRef, NodeOutput } from '../ir.js';
 import { scalarToNumber } from '../ir.js';
 import type { ResolvedModel } from '../resolve.js';
 import { resolve, expandNodeInputs, expandFeatures, resolveTensorValue } from '../resolve.js';
 import type { TensorData } from './ops.js';
-import { tensorToData, tensorCols } from './ops.js';
+import { tensorToData, tensorCols, sparseToData } from './ops.js';
 import { executeTree, executeTreeEnsemble } from './tree.js';
 import { executeLinear } from './linear.js';
 import { executeNeuralNetwork } from './nn.js';
@@ -31,6 +31,8 @@ import {
   executeNGram, executeStopWordsRemover, executeCountVectorizer,
   executeHashingVectorizer, executeTfIdfTransformer, executeWord2Vec,
 } from './preprocess.js';
+import { upgradeModel } from '../upgrade.js';
+import { OPERATORS } from './operators.js';
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
@@ -102,7 +104,8 @@ export class Engine {
   private resolved: ResolvedModel;
 
   constructor(model: OMLEModel) {
-    this.resolved = resolve(model);
+    // An older MINOR runs as its current-format equivalent (see upgrade.ts).
+    this.resolved = resolve(upgradeModel(model));
   }
 
   run(inputs: InferenceInput): InferenceOutput {
@@ -436,22 +439,22 @@ function executeNode(
   } else if (node.anomaly_detection) {
     // Returns null for the implementations this engine does not cover; the
     // node then publishes nothing rather than a wrong score.
-    outputData = executeAnomalyDetection(
+    const score = executeAnomalyDetection(
       node.anomaly_detection, flatInputs, numSlots, N, resolved);
-    if (!outputData) return;
-    outputWidth = 1;
+    if (!score) return;
+    publishAnomalyOutputs(node, score, N, namespace);
+    return;
   } else if (node.clustering) {
-    const { labels, distances } = executeClustering(
+    const { labels, scores, numClusters } = executeClustering(
       node.clustering, flatInputs, numSlots, N, resolved);
-    // Publish cluster label and distance as separate outputs
-    publishClusteringOutputs(node, labels, distances, namespace, N);
+    publishClusteringOutputs(node, labels, scores, numClusters, namespace, N);
     return;
   } else if (node.op === 'OrdinalEncoder' || node.op === 'ordinal_encoder' ||
              node.op === 'TargetEncoder' || node.op === 'CountEncoder' ||
              node.op === 'WOEEncoder' || node.op === 'JamesSteinEncoder' ||
              node.op === 'MEstimateEncoder' || node.op === 'QuantileEncoder' ||
              node.op === 'CatBoostEncoder' || node.op === 'LeaveOneOutEncoder') {
-    executeOrdinalEncoder(node, inputNames, namespace, N);
+    executeOrdinalEncoder(node, inputNames, namespace, N, resolved);
     return;
   } else if (node.op === 'LabelEncoder') {
     executeLabelEncoder(node, inputNames, namespace, N);
@@ -562,13 +565,11 @@ function executeNode(
     executeKNN(node, inputNames, namespace, N, resolved);
     return;
   } else {
-    // Generic operator — pass through first input as-is (placeholder)
-    if (inputNames.length > 0) {
-      const td = namespace.get(inputNames[0]);
-      for (const out of node.outputs ?? []) {
-        if (td) namespace.set(out.name, td);
-      }
-    }
+    const op = OPERATORS[node.op ?? ''];
+    // An operator omle.js does not implement is an error: passing its input
+    // through, as this once did, gave a wrong answer instead of none.
+    if (!op) throw new Error(`${node.domain ?? ''}/${node.op ?? ''} is not implemented in omle.js`);
+    op(node, inputNames, namespace, N, resolved);
     return;
   }
 
@@ -631,30 +632,45 @@ function executeOrdinalEncoder(
   inputNames: string[],
   namespace: Map<string, TensorData>,
   N: number,
+  resolved: ResolvedModel,
 ): void {
   const attrs = node.attributes ?? [];
-  const catAttr = attrs.find(a => a.name === 'categories');
-  const offAttr = attrs.find(a => a.name === 'category_offsets');
-  if (!catAttr?.tensor) return;
+  // Each table inline, or a reference to a tensor entry.
+  const table = (name: string): TensorData | null => {
+    const a = attrs.find(x => x.name === name);
+    if (a?.tensor) return tensorToData(a.tensor);
+    if (a?.tensor_ref) {
+      const entry = resolved.tensorIndex.get(a.tensor_ref.id);
+      if (entry?.dense) return tensorToData(entry.dense);
+    }
+    return null;
+  };
+  const catTd = table('categories');
+  if (!catTd) return;
 
-  const categories = tensorToData(catAttr.tensor).data as string[];
+  const categories = Array.from(catTd.data as ArrayLike<unknown>, String);
   // When offsets are absent (e.g. Spark StringIndexer single-feature), default to one feature spanning all categories.
-  const offsets: number[] = offAttr?.tensor
-    ? Array.from(tensorToData(offAttr.tensor).data as Float64Array)
-    : [0, categories.length];
+  const offTd = table('category_offsets');
+  const offsets: number[] = offTd ? Array.from(offTd.data as ArrayLike<unknown>, Number) : [0, categories.length];
 
   // Optional: target-encoded float values per category (e.g. CatBoost encoder)
-  const encAttr = attrs.find(a => a.name === 'encoded_values');
-  const defAttr = attrs.find(a => a.name === 'default_values');
-  const encodedValues = encAttr?.tensor ? tensorToData(encAttr.tensor).data as Float64Array : null;
-  const defaultValues = defAttr?.tensor ? tensorToData(defAttr.tensor).data as Float64Array : null;
+  const encTd = table('encoded_values');
+  const defTd = table('default_values');
+  const encodedValues = encTd ? Float64Array.from(encTd.data as ArrayLike<number>, Number) : null;
+  const defaultValues = defTd ? Float64Array.from(defTd.data as ArrayLike<number>, Number) : null;
 
   // numFeatures comes from offsets when a single matrix input is provided,
   // or from the number of named inputs when each feature is a separate column.
   const numFeatures = inputNames.length > 1
     ? inputNames.length
     : (offsets.length > 1 ? offsets.length - 1 : 1);
-  const out = new Float64Array(N * numFeatures);
+  // A multiclass TargetEncoder holds K values per category (encoded_values
+  // [C_total, K], default_values [F, K]) and gives K columns per feature.
+  const multiclass = attrs.find(a => a.name === 'target_kind')?.s === 'multiclass';
+  const K = multiclass && encodedValues && categories.length
+    ? Math.max(1, Math.round(encodedValues.length / categories.length)) : 1;
+  const width = numFeatures * K;
+  const out = new Float64Array(N * width);
 
   // Single matrix input: all features share one TensorData with column stride numFeatures.
   const singleTd = inputNames.length === 1 ? namespace.get(inputNames[0]) : undefined;
@@ -666,21 +682,22 @@ function executeOrdinalEncoder(
     const end = offsets[fi + 1] ?? categories.length;
 
     if (encodedValues) {
+      // Category value -> its index in the table.
       const catStrMap = new Map<string, number>();
       const catNumMap = new Map<number, number>();
       for (let ci = start; ci < end; ci++) {
-        catStrMap.set(categories[ci], encodedValues[ci]);
+        catStrMap.set(categories[ci], ci);
         const n = Number(categories[ci]);
-        if (!isNaN(n)) catNumMap.set(n, encodedValues[ci]);
+        if (!isNaN(n)) catNumMap.set(n, ci);
       }
-      const defaultVal = defaultValues?.[fi] ?? NaN;
       for (let row = 0; row < N; row++) {
         const raw = singleData ? singleData[row * numFeatures + fi]
                                : (namespace.get(inputNames[fi])?.data as unknown[])?.[row];
-        const v = isNumericInput
-          ? (catNumMap.get(raw as number) ?? defaultVal)
-          : (catStrMap.get(String(raw)) ?? defaultVal);
-        out[row * numFeatures + fi] = v;
+        const hit = isNumericInput ? catNumMap.get(raw as number) : catStrMap.get(String(raw));
+        for (let j = 0; j < K; j++) {
+          out[row * width + fi * K + j] = hit === undefined
+            ? (defaultValues?.[fi * K + j] ?? NaN) : encodedValues[hit * K + j]!;
+        }
       }
     } else {
       const catStrMap = new Map<string, number>();
@@ -696,14 +713,14 @@ function executeOrdinalEncoder(
         const v = isNumericInput
           ? (catNumMap.get(raw as number) ?? NaN)
           : (catStrMap.get(String(raw)) ?? NaN);
-        out[row * numFeatures + fi] = v;
+        out[row * width + fi] = v;
       }
     }
   }
 
   const outputs = node.outputs ?? [];
   if (outputs.length > 0) {
-    namespace.set(outputs[0].name, { dtype: 'FLOAT64', shape: [N, numFeatures], data: out });
+    namespace.set(outputs[0].name, { dtype: 'FLOAT64', shape: [N, width], data: out });
   }
 }
 
@@ -977,6 +994,10 @@ function executeSoftVote(
 
   const inputs = inputNames.map(n => namespace.get(n)).filter(Boolean) as TensorData[];
   if (inputs.length === 0) return;
+  // Each input's weight (1 when absent), as omle-runtime applies them: the
+  // weighted average, or each stacked column times its weight.
+  const weights = [...(node.attributes?.find(a => a.name === 'weights')?.float64s ?? [])].map(Number);
+  while (weights.length < inputs.length) weights.push(1);
   const colsPerInput = inputs.map(td => (td.shape.length >= 2 ? td.shape[td.shape.length - 1] : 1));
   const allSameWidth = colsPerInput.every(c => c === colsPerInput[0]);
 
@@ -992,7 +1013,7 @@ function executeSoftVote(
       const k = colsPerInput[ii];
       const src = inputs[ii].data as Float64Array;
       for (let row = 0; row < N; row++) {
-        for (let c = 0; c < k; c++) raw[row * cols + colOffset + c] = src[row * k + c];
+        for (let c = 0; c < k; c++) raw[row * cols + colOffset + c] = weights[ii]! * src[row * k + c]!;
       }
       colOffset += k;
     }
@@ -1008,11 +1029,12 @@ function executeSoftVote(
     // VotingClassifier soft: average per-class probabilities across all classifiers.
     cols = colsPerInput[0];
     prob = new Float64Array(N * cols);
-    for (const td of inputs) {
+    inputs.forEach((td, k) => {
       const src = td.data as Float64Array;
-      for (let i = 0; i < N * cols; i++) prob[i] += src[i];
-    }
-    for (let i = 0; i < prob.length; i++) prob[i] /= inputs.length;
+      for (let i = 0; i < N * cols; i++) prob[i] = prob[i]! + weights[k]! * src[i]!;
+    });
+    const total = weights.slice(0, inputs.length).reduce((a, b) => a + b, 0) || 1;
+    for (let i = 0; i < prob.length; i++) prob[i] = prob[i]! / total;
   } else {
     // Single input (or unequal widths): concatenate and pass through.
     cols = colsPerInput.reduce((a, b) => a + b, 0);
@@ -1037,13 +1059,14 @@ function executeSoftVote(
     pred[row] = maxIdx;
   }
 
-  for (const out of node.outputs ?? []) {
-    if (out.role === 'PROBABILITY') {
-      namespace.set(out.name, { dtype: 'FLOAT64', shape: [N, cols], data: prob });
-    } else if (out.role === 'PREDICTION') {
-      namespace.set(out.name, { dtype: 'FLOAT64', shape: [N], data: pred });
-    }
-  }
+  // As omle-runtime: the first output is the probabilities, a second the
+  // label, whatever their roles (a role names one when it is given).
+  (node.outputs ?? []).forEach((out, i) => {
+    const isLabel = out.role === 'PREDICTION' || (out.role !== 'PROBABILITY' && i === 1);
+    namespace.set(out.name, isLabel
+      ? { dtype: 'FLOAT64', shape: [N], data: pred }
+      : { dtype: 'FLOAT64', shape: [N, cols], data: prob });
+  });
 }
 
 // ── MajorityVote ──────────────────────────────────────────────────────────────
@@ -1095,6 +1118,7 @@ function executeKNN(
     if (a.tensor_ref) {
       const entry = resolved.tensorIndex.get(a.tensor_ref.id);
       if (entry?.dense) return tensorToData(entry.dense);
+      if (entry?.sparse) return sparseToData(entry.sparse);
     }
     return null;
   }
@@ -1103,113 +1127,132 @@ function executeKNN(
   const trainTargTd = attrTd('train_targets');
   if (!trainFeatTd || !trainTargTd) return;
 
-  const task        = attr('task')?.s ?? 'regression';
+  // task_type is the spec's name; task ("regression" / "classification") is
+  // what models written before it carry.
+  const task        = attr('task_type')?.s ?? attr('task')?.s ?? 'classification';
+  const isClassify  = task !== 'regression';
   const weights     = attr('weights')?.s ?? 'uniform';
-  const neighborMode = attr('neighbor_mode')?.s ?? 'knn';
-  const metric      = attr('metric')?.s ?? 'minkowski';
+  // "k_neighbors" is the spec's name, "knn" the older one.
+  const isRadius    = attr('neighbor_mode')?.s === 'radius';
+  const metric      = attr('metric')?.s ?? 'euclidean';
   const radius      = attr('radius')?.f64 ?? 1.0;
-  const k           = attr('n_neighbors')?.i ?? 5;
-  const nClasses    = attr('n_classes')?.i ?? 2;
+  const k           = Number(attr('n_neighbors')?.i ?? 5);
+  const nClasses    = Number(attr('n_classes')?.i ?? 2);
   const outlierTd   = attrTd('outlier_label');
-  const outlierLabel = outlierTd ? Number((outlierTd.data as Float64Array)[0]) : 0;
+  const emptyPolicy = attr('empty_neighbor_policy')?.s ?? 'error';
+  const defaultTd   = attrTd('default_target');
+  if (!['euclidean', 'manhattan', 'minkowski', 'chebyshev', 'cosine'].includes(metric))
+    throw new Error(`KNN: metric '${metric}' is not supported`);
+  if (weights !== 'uniform' && weights !== 'distance')
+    throw new Error('KNN: weights must be uniform or distance');
 
-  // Minkowski p from metric_param_values (default p=2 = Euclidean).
-  // Well-known named metrics override the param: manhattan=1, euclidean=2, chebyshev=Inf.
-  const paramValsTd = attrTd('metric_param_values');
-  const metricP = paramValsTd ? Number((paramValsTd.data as Float64Array)[0]) : 2;
-  const p = metric === 'manhattan' ? 1
-    : metric === 'euclidean' ? 2
-    : metric === 'chebyshev' ? Infinity
-    : metricP;
+  // Minkowski p: metric_param_names / metric_param_values, or the older "p".
+  let p = attr('p')?.f64 ?? 2;
+  const paramNames = attr('metric_param_names')?.strings ?? [];
+  const paramVals = attrTd('metric_param_values');
+  paramNames.forEach((name, i) => {
+    if (name === 'p' && paramVals) p = Number((paramVals.data as ArrayLike<number>)[i]);
+  });
 
   const nTrain  = trainFeatTd.shape[0];
   const nFeat   = trainFeatTd.shape.length >= 2 ? trainFeatTd.shape[1] : 1;
   const trainX  = trainFeatTd.data as Float64Array;
-  const trainY  = trainTargTd.data as Float64Array;
+  const trainY  = trainTargTd.data as ArrayLike<number>;
+  // A regressor's targets are [M] or [M, T]: one output column per target.
+  const T = !isClassify && trainTargTd.shape.length >= 2 ? trainTargTd.shape[1] : 1;
 
-  // Merge query inputs into a single [N, nFeat] matrix
   const queryTd = namespace.get(inputNames[0]);
   if (!queryTd) return;
   const queryX = queryTd.data as Float64Array;
 
-  function minkowski(ai: number, bi: number): number {
-    if (p === Infinity) {
-      let maxDist = 0;
+  function distance(ai: number, bi: number): number {
+    const q = ai * nFeat, t = bi * nFeat;
+    if (metric === 'chebyshev') {
+      let m = 0;
+      for (let f = 0; f < nFeat; f++) m = Math.max(m, Math.abs(queryX[q + f] - trainX[t + f]));
+      return m;
+    }
+    if (metric === 'cosine') {
+      let dot = 0, nq = 0, nt = 0;
       for (let f = 0; f < nFeat; f++) {
-        const d = Math.abs(queryX[ai * nFeat + f] - trainX[bi * nFeat + f]);
-        if (d > maxDist) maxDist = d;
+        dot += queryX[q + f] * trainX[t + f]; nq += queryX[q + f] ** 2; nt += trainX[t + f] ** 2;
       }
-      return maxDist;
+      const denom = Math.sqrt(nq) * Math.sqrt(nt);
+      return denom > 0 ? 1 - dot / denom : 1;
     }
+    const pp = metric === 'manhattan' ? 1 : metric === 'euclidean' ? 2 : p;
     let sum = 0;
-    for (let f = 0; f < nFeat; f++) {
-      sum += Math.abs(queryX[ai * nFeat + f] - trainX[bi * nFeat + f]) ** p;
+    if (pp === 1) { for (let f = 0; f < nFeat; f++) sum += Math.abs(queryX[q + f] - trainX[t + f]); return sum; }
+    if (pp === 2) {
+      for (let f = 0; f < nFeat; f++) { const d = queryX[q + f] - trainX[t + f]; sum += d * d; }
+      return Math.sqrt(sum);
     }
-    return sum ** (1 / p);
+    for (let f = 0; f < nFeat; f++) sum += Math.abs(queryX[q + f] - trainX[t + f]) ** pp;
+    return sum ** (1 / pp);
   }
 
-  const isRadius    = neighborMode === 'radius';
-  const isClassify  = task === 'classification';
-
-  const predOut  = new Float64Array(N);
-  const probOut  = isClassify ? new Float64Array(N * nClasses) : null;
+  const predOut = new Float64Array(N * T);
+  const probOut = isClassify ? new Float64Array(N * nClasses) : null;
 
   for (let row = 0; row < N; row++) {
-    // Compute distances to all training points
-    const dists: { d: number; idx: number }[] = [];
+    let dists: { d: number; idx: number }[] = [];
     for (let t = 0; t < nTrain; t++) {
-      const d = minkowski(row, t);
-      if (isRadius ? d <= radius : true) dists.push({ d, idx: t });
+      const d = distance(row, t);
+      if (!isRadius || d <= radius) dists.push({ d, idx: t });
     }
-
-    if (!isRadius) {
-      // k-NN: keep only k nearest
-      dists.sort((a, b) => a.d - b.d);
-      dists.splice(k);
-    }
+    dists.sort((a, b) => a.d - b.d || a.idx - b.idx);
+    if (!isRadius) dists = dists.slice(0, Math.min(k, nTrain));
 
     if (dists.length === 0) {
-      // Outlier: no neighbors within radius
-      predOut[row] = outlierLabel;
-      if (probOut) {
-        const cls = Math.round(outlierLabel);
-        if (cls >= 0 && cls < nClasses) probOut[row * nClasses + cls] = 1;
-        else probOut[row * nClasses] = 1;
+      if (isClassify && outlierTd) {
+        const label = Number((outlierTd.data as ArrayLike<number>)[0]);
+        predOut[row] = label;
+        if (probOut && label >= 0 && label < nClasses) probOut[row * nClasses + label] = 1;
+        continue;
       }
-      continue;
+      if (emptyPolicy === 'default_value' && defaultTd) {
+        const dv = defaultTd.data as ArrayLike<number>;
+        for (let t = 0; t < T; t++) predOut[row * T + t] = Number(dv[Math.min(t, dv.length - 1)]);
+        if (probOut) probOut.fill(NaN, row * nClasses, (row + 1) * nClasses);
+        continue;
+      }
+      throw new Error('KNN: a row has no neighbour within the radius');
     }
 
+    // scikit-learn's weights: 1/d, except that a row with a neighbour at
+    // distance 0 weighs those neighbours 1 and the others 0.
+    const anyZero = weights === 'distance' && dists.some(x => x.d === 0);
+    const w = dists.map(x => weights !== 'distance' ? 1 : anyZero ? (x.d === 0 ? 1 : 0) : 1 / x.d);
+
     if (isClassify) {
-      const votes = new Float64Array(nClasses);
-      for (const { d, idx } of dists) {
-        const cls = Math.round(trainY[idx]);
-        if (cls < 0 || cls >= nClasses) continue;
-        const w = (weights === 'distance') ? (d === 0 ? 1e12 : 1 / d) : 1;
-        votes[cls] += w;
-      }
-      const total = votes.reduce((a, b) => a + b, 0);
-      let maxV = -Infinity, maxC = 0;
-      for (let c = 0; c < nClasses; c++) {
-        if (probOut) probOut[row * nClasses + c] = total > 0 ? votes[c] / total : 1 / nClasses;
-        if (votes[c] > maxV) { maxV = votes[c]; maxC = c; }
-      }
-      predOut[row] = maxC;
+      const votes = new Map<number, number>();
+      let total = 0;
+      dists.forEach(({ idx }, j) => {
+        const c = Math.round(Number(trainY[idx]));
+        votes.set(c, (votes.get(c) ?? 0) + w[j]!);
+        total += w[j]!;
+      });
+      let best = Infinity, bestW = -Infinity;
+      for (const [c, cw] of votes) if (cw > bestW || (cw === bestW && c < best)) { best = c; bestW = cw; }
+      predOut[row] = best;
+      if (probOut) for (let c = 0; c < nClasses; c++)
+        probOut[row * nClasses + c] = total > 0 ? (votes.get(c) ?? 0) / total : 0;
     } else {
-      let num = 0, den = 0;
-      for (const { d, idx } of dists) {
-        const w = (weights === 'distance') ? (d === 0 ? 1e12 : 1 / d) : 1;
-        num += w * trainY[idx];
-        den += w;
+      const den = w.reduce((a, b) => a + b, 0);
+      for (let t = 0; t < T; t++) {
+        let num = 0;
+        dists.forEach(({ idx }, j) => { num += w[j]! * Number(trainY[idx * T + t]); });
+        predOut[row * T + t] = weights === 'distance' ? num / den : num / dists.length;
       }
-      predOut[row] = den > 0 ? num / den : 0;
     }
   }
 
   for (const out of node.outputs ?? []) {
     if (out.role === 'PROBABILITY' && probOut) {
       namespace.set(out.name, { dtype: 'FLOAT64', shape: [N, nClasses], data: probOut });
-    } else if (out.role === 'PREDICTION' || out.role === 'SCORE' || !out.role) {
-      namespace.set(out.name, { dtype: 'FLOAT64', shape: [N], data: predOut });
+    } else if (out.role !== 'PROBABILITY') {
+      // The prediction, whatever its role (an INTERMEDIATE feeding a graph too).
+      namespace.set(out.name, { dtype: 'FLOAT64', shape: T > 1 ? [N, T] : [N], data: predOut });
     }
   }
 }
@@ -1249,6 +1292,31 @@ function buildFlatSlotSpace(
 
 // ── Output publishing ─────────────────────────────────────────────────────────
 
+// The omle.ml/AnomalyDetection contract, as omle-runtime maps it: an output
+// whose role is PREDICTION or whose name says prediction is +1 (inlier) or -1
+// (the decision value below 0); one whose name says decision is the score
+// less the detector's offset; any other the score itself.
+function publishAnomalyOutputs(
+  node: Node, score: Float64Array, N: number, namespace: Map<string, TensorData>,
+) {
+  const ad = node.anomaly_detection!;
+  const variant = ad.isolation_forest ?? ad.one_class_svm ?? ad.linear_one_class_svm
+    ?? ad.local_outlier_factor ?? ad.elliptic_envelope;
+  const offsetScalar = (variant as { offset?: Parameters<typeof scalarToNumber>[0] } | undefined)?.offset
+    ?? ad.threshold;
+  const offset = offsetScalar != null ? scalarToNumber(offsetScalar) : 0;
+  const outputs = node.outputs?.length ? node.outputs : [{ name: 'score' } as NodeOutput];
+  for (const out of outputs) {
+    let data = score;
+    if (out.role === 'PREDICTION' || out.name.includes('prediction')) {
+      data = score.map(v => (v - offset >= 0 ? 1 : -1));
+    } else if (out.name.includes('decision')) {
+      data = score.map(v => v - offset);
+    }
+    namespace.set(out.name, { dtype: 'FLOAT64', shape: [N], data });
+  }
+}
+
 function publishNumericOutputs(
   node: Node,
   outputData: Float64Array,
@@ -1281,8 +1349,10 @@ function publishNumericOutputs(
   // probabilities. PREDICTION must be derived (argmax or 0.5 threshold).
   const hasProbOutput = outputs.some(o => o.role === 'PROBABILITY');
 
-  // Binary classification: scalar probability → expand to [1-p, p] two-column output
-  const isBinaryScalar = hasProbOutput && outputWidth === 1;
+  // Binary classification: scalar probability → expand to [1-p, p] two-column
+  // output; a raw decision value (an SVM without Platt) stays one column.
+  const raw = (outputData as Float64Array & { rawScores?: boolean }).rawScores;
+  const isBinaryScalar = hasProbOutput && outputWidth === 1 && !raw;
   let probData = outputData;
   let probWidth = outputWidth;
   if (isBinaryScalar) {
@@ -1294,8 +1364,13 @@ function publishNumericOutputs(
     probWidth = 2;
   }
 
+  // A model whose label is not its highest score (a one-vs-one SVM's vote)
+  // carries the labels with its scores.
+  const labels = (outputData as Float64Array & { labels?: Float64Array }).labels;
   for (const out of outputs) {
-    if (out.role === 'PREDICTION' && hasProbOutput) {
+    if (out.role === 'PREDICTION' && labels) {
+      namespace.set(out.name, { dtype: 'FLOAT64', shape: [N], data: labels });
+    } else if (out.role === 'PREDICTION' && hasProbOutput) {
       const pred = new Float64Array(N);
       for (let row = 0; row < N; row++) {
         let maxVal = -Infinity, maxIdx = 0;
@@ -1323,24 +1398,27 @@ function publishNumericOutputs(
   }
 }
 
+// The first output is the assigned cluster, [N]; a second output is the
+// per-cluster scores, [N, numClusters]: distances to each center, or each
+// mixture component's posterior probability.
 function publishClusteringOutputs(
   node: Node,
   labels: Int32Array,
-  distances: Float64Array,
+  scores: Float64Array,
+  numClusters: number,
   namespace: Map<string, TensorData>,
   N: number,
 ) {
   const outputs = node.outputs ?? [];
-  for (const out of outputs) {
-    const role = out.role;
-    if (role === 'PREDICTION' || outputs.indexOf(out) === 0) {
+  outputs.forEach((out, i) => {
+    if (i === 0) {
       const data = new Float64Array(labels.length);
-      for (let i = 0; i < labels.length; i++) data[i] = labels[i];
+      for (let r = 0; r < labels.length; r++) data[r] = labels[r];
       namespace.set(out.name, { dtype: 'FLOAT64', shape: [N], data });
-    } else {
-      namespace.set(out.name, { dtype: 'FLOAT64', shape: [N], data: distances });
+    } else if (i === 1) {
+      namespace.set(out.name, { dtype: 'FLOAT64', shape: [N, numClusters], data: scores });
     }
-  }
+  });
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

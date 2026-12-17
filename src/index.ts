@@ -10,6 +10,8 @@
 export * from './ir.js';
 export * from './io.js';
 export { fromProtoBinary } from './proto.js';
+export { FORMAT_VERSION } from './proto_descriptor.js';
+export { upgradeModel } from './upgrade.js';
 export * from './resolve.js';
 export * from './validate.js';
 

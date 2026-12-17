@@ -2,8 +2,8 @@
 
 import { describe, test, expect } from 'vitest';
 import { evalPredicate, scalarEquals } from '../../../src/engine/predicates.js';
-import type { Predicate, ColumnResolver } from '../../../src/engine/predicates.js';
-import type { Scalar } from '../../../src/ir.js';
+import type { ColumnResolver } from '../../../src/engine/predicates.js';
+import type { Predicate, Scalar } from '../../../src/ir.js';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 

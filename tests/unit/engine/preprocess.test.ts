@@ -83,6 +83,22 @@ describe('executeTokenizer', () => {
     executeTokenizer(node([]), ['text'], ns, 1);
     expect(getStringOut(ns)[0]).toEqual([]);
   });
+
+  test('splits on ASCII whitespace only, as Java\'s \\s (Spark)', () => {
+    const ns = new Map<string, TensorData>([
+      ['text', { dtype: 'STRING', shape: [1], data: ['A\u00a0B\tC\u2003D\nÜBER'] }],
+    ]);
+    executeTokenizer(node([]), ['text'], ns, 1);
+    expect(getStringOut(ns)[0]).toEqual(['a\u00a0b', 'c\u2003d', 'über']);
+  });
+
+  test('lowercase=false keeps the case', () => {
+    const ns = new Map<string, TensorData>([
+      ['text', { dtype: 'STRING', shape: [1], data: ['Hello World'] }],
+    ]);
+    executeTokenizer(node([{ name: 'lowercase', b: false }]), ['text'], ns, 1);
+    expect(getStringOut(ns)[0]).toEqual(['Hello', 'World']);
+  });
 });
 
 // ── executeRegexTokenizer ─────────────────────────────────────────────────────
@@ -112,6 +128,37 @@ describe('executeRegexTokenizer', () => {
       { name: 'min_token_length', i: 1 },
     ]), ['text'], ns, 1);
     expect(getStringOut(ns)[0]).toEqual(['hello', 'world']);
+  });
+
+  // scikit-learn's default token_pattern; reference tokens from
+  // CountVectorizer(lowercase=...).build_analyzer().
+  const TEXT = 'Naïve CAFÉ 🙂 émoji ÜBER straße ΣΊΣΥΦΟΣ mat_cat 2nd x y';
+  const sklearnTokens = (lowercase: boolean) => {
+    const ns = new Map<string, TensorData>([['text', { dtype: 'STRING', shape: [1], data: [TEXT] }]]);
+    executeRegexTokenizer(node([
+      { name: 'pattern', s: '(?u)\\b\\w\\w+\\b' }, { name: 'gaps', b: false },
+      { name: 'lowercase', b: lowercase },
+    ]), ['text'], ns, 1);
+    return getStringOut(ns)[0];
+  };
+  test("(?u)\\b\\w\\w+\\b: Unicode word runs, as scikit-learn's analyzer", () =>
+    expect(sklearnTokens(true)).toEqual(
+      ['naïve', 'café', 'émoji', 'über', 'straße', 'σίσυφος', 'mat_cat', '2nd']));
+  test('lowercase=false keeps the case', () =>
+    expect(sklearnTokens(false)).toEqual(
+      ['Naïve', 'CAFÉ', 'émoji', 'ÜBER', 'straße', 'ΣΊΣΥΦΟΣ', 'mat_cat', '2nd']));
+
+  test('without (?u), \\w is ASCII, as in RE2 and Java', () => {
+    const ns = new Map<string, TensorData>([['text', { dtype: 'STRING', shape: [1], data: ['naïve café'] }]]);
+    executeRegexTokenizer(node([{ name: 'pattern', s: '\\w+' }, { name: 'gaps', b: false }]), ['text'], ns, 1);
+    expect(getStringOut(ns)[0]).toEqual(['na', 've', 'caf']);
+  });
+
+  test('min_token_length counts code points', () => {
+    const ns = new Map<string, TensorData>([['text', { dtype: 'STRING', shape: [1], data: ['🙂🙂 a bb'] }]]);
+    executeRegexTokenizer(node([{ name: 'pattern', s: '\\s+' }, { name: 'min_token_length', i: 2 }]),
+                          ['text'], ns, 1);
+    expect(getStringOut(ns)[0]).toEqual(['🙂🙂', 'bb']);
   });
 });
 

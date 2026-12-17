@@ -2,7 +2,7 @@
 
 import { describe, test, expect } from 'vitest';
 import { executeSVM } from '../../../src/engine/svm.js';
-import type { SVM } from '../../../src/ir.js';
+import type { SVM, TensorValue } from '../../../src/ir.js';
 import type { ResolvedModel } from '../../../src/resolve.js';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -15,7 +15,7 @@ function f64(...values: number[]): Float64Array {
   return new Float64Array(values);
 }
 
-function tv(data: number[], shape: number[]) {
+function tv(data: number[], shape: number[]): TensorValue {
   return { tensor: { type: { dtype: 'FLOAT64', shape }, float64_data: data } };
 }
 

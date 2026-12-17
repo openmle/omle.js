@@ -1,6 +1,7 @@
 // Core tensor operations and post-transforms used by the reference engine.
 
-import type { Tensor, DataType, PostTransform } from '../ir.js';
+import { erfc } from './special.js';
+import type { Tensor, DataType, PostTransform, SparseTensor } from '../ir.js';
 
 // ── TensorData — internal engine representation ───────────────────────────────
 
@@ -163,19 +164,18 @@ export function applyPostTransform(
       return out;
     }
 
+    // LOGIT, PROBIT, CLOGLOG, CAUCHIT and LOGLOG apply the inverse of the
+    // link they name: LOGIT is the sigmoid.
     case 'LOGIT': {
       const out = new Float64Array(scores.length);
-      for (let i = 0; i < scores.length; i++) {
-        const p = scores[i];
-        out[i] = Math.log(p / (1 - p));
-      }
+      for (let i = 0; i < scores.length; i++) out[i] = 1 / (1 + Math.exp(-scores[i]));
       return out;
     }
 
     case 'PROBIT': {
-      // Rational approximation for inverse normal CDF
+      // The standard normal CDF, erfc(-x / sqrt(2)) / 2.
       const out = new Float64Array(scores.length);
-      for (let i = 0; i < scores.length; i++) out[i] = probitApprox(scores[i]);
+      for (let i = 0; i < scores.length; i++) out[i] = 0.5 * erfc(-scores[i] * Math.SQRT1_2);
       return out;
     }
 
@@ -251,18 +251,19 @@ export function matmulBias(
   return out;
 }
 
-// ── Probit approximation ──────────────────────────────────────────────────────
-
-function probitApprox(p: number): number {
-  if (p <= 0) return -Infinity;
-  if (p >= 1) return Infinity;
-  // Beasley-Springer-Moro algorithm approximation
-  const a = [2.515517, 0.802853, 0.010328];
-  const b = [1.432788, 0.189269, 0.001308];
-  const sign = p < 0.5 ? -1 : 1;
-  const q = Math.min(p, 1 - p);
-  const t = Math.sqrt(-2 * Math.log(q));
-  const num = a[0] + a[1] * t + a[2] * t * t;
-  const den = 1 + b[0] * t + b[1] * t * t + b[2] * t * t * t;
-  return sign * (t - num / den);
+/** A sparse (CSR) constant as a dense [N, D] float64 tensor: its type gives
+ *  the shape, and an unstored cell is the default value (0 when unset). */
+export function sparseToData(sparse: SparseTensor): TensorData | null {
+  const csr = sparse.csr;
+  const shape = (sparse.type?.shape ?? []).map(Number);
+  if (!csr || shape.length !== 2) return null;
+  const [rows, cols] = shape as [number, number];
+  const values = (csr.float64_data ?? csr.float32_data ?? csr.int64_data ?? csr.int32_data ?? []).map(Number);
+  const d = sparse.default_value;
+  const fill = Number(d?.double_value ?? d?.float_value ?? d?.int_value ?? 0);
+  const data = new Float64Array(rows * cols).fill(fill);
+  for (let r = 0; r < rows; r++)
+    for (let k = Number(csr.indptr[r]); k < Number(csr.indptr[r + 1]); k++)
+      data[r * cols + Number(csr.indices[k])] = values[k]!;
+  return { dtype: 'FLOAT64', shape: [rows, cols], data };
 }

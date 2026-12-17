@@ -1,8 +1,10 @@
 // Preprocessing operator implementations for omle.feature and omle.core ops.
 
-import type { Node, Attribute, Expression } from '../ir.js';
+import type { Node, Attribute } from '../ir.js';
 import type { TensorData } from './ops.js';
-import { tensorToData, tensorCols } from './ops.js';
+import { tensorToData, tensorCols, sparseToData } from './ops.js';
+import { evalExpr, unaryFunction } from './functions.js';
+import { npInterp, ppnd16 } from './special.js';
 import type { ResolvedModel } from '../resolve.js';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -20,6 +22,7 @@ function getTensorData(
   if (attr.tensor_ref) {
     const entry = resolved.tensorIndex.get(attr.tensor_ref.id);
     if (entry?.dense) return tensorToData(entry.dense);
+    if (entry?.sparse) return sparseToData(entry.sparse);
   }
   return null;
 }
@@ -123,7 +126,10 @@ export function executeTokenizer(
   if (!td) return;
   const strings = td.data as string[];
 
-  const tokenized = strings.map(s => s.toLowerCase().trim().split(/\s+/).filter(t => t.length > 0));
+  const lowercase = (node.attributes ?? []).find(a => a.name === 'lowercase')?.b ?? true;
+  // Splits on ASCII whitespace only, Java's \s, as Spark does.
+  const tokenized = strings.map(s =>
+    (lowercase ? s.toLowerCase() : s).split(/[ \t\n\v\f\r]+/).filter(t => t.length > 0));
   const maxLen = tokenized.reduce((m, toks) => Math.max(m, toks.length), 0);
 
   const out: string[] = [];
@@ -151,15 +157,29 @@ export function executeRegexTokenizer(
   if (!td) return;
   const strings = td.data as string[];
 
-  const pattern   = (node.attributes ?? []).find(a => a.name === 'pattern')?.s ?? '\\s+';
-  const gaps      = (node.attributes ?? []).find(a => a.name === 'gaps')?.b ?? true;
-  const minLen    = (node.attributes ?? []).find(a => a.name === 'min_token_length')?.i ?? 1;
-  const re        = new RegExp(pattern);
+  const attrs     = node.attributes ?? [];
+  let pattern     = attrs.find(a => a.name === 'pattern')?.s ?? '\\s+';
+  const gaps      = attrs.find(a => a.name === 'gaps')?.b ?? true;
+  const minLen    = attrs.find(a => a.name === 'min_token_length')?.i ?? 1;
+  const lowercase = attrs.find(a => a.name === 'lowercase')?.b ?? true;
+  const codePoints = (t: string) => [...t].length;
+
+  // A (?u) word-run pattern, scikit-learn's (?u)\b\w\w+\b among them: its
+  // tokens are the maximal runs of Unicode word characters (Python's \w: the
+  // alphanumeric code points and '_') of at least k code points.
+  const wordRun = gaps ? 0 : wordRunMinLength(pattern);
+  // Otherwise (?u) is dropped and the classes are ASCII, as RE2 and Java have
+  // them; the 'u' flag keeps a code point whole where the pattern allows it.
+  if (pattern.startsWith('(?u)')) pattern = pattern.slice(4);
+  const compile = (flags: string): RegExp => {
+    try { return new RegExp(pattern, flags + 'u'); } catch { return new RegExp(pattern, flags); }
+  };
+  const re = wordRun > 0 ? /[\p{L}\p{N}_]+/gu : compile('g');
 
   const tokenized = strings.map(s => {
-    const lower = s.toLowerCase();
-    const toks  = gaps ? lower.split(re) : (lower.match(new RegExp(pattern, 'g')) ?? []);
-    return toks.filter(t => t.length >= minLen);
+    const text = lowercase ? s.toLowerCase() : s;
+    const toks = gaps ? text.split(re) : (text.match(re) ?? []);
+    return toks.filter(t => codePoints(t) >= Math.max(minLen, wordRun));
   });
 
   const maxLen = tokenized.reduce((m, toks) => Math.max(m, toks.length), 0);
@@ -176,6 +196,13 @@ export function executeRegexTokenizer(
       data: out,
     });
   }
+}
+
+// k when pattern is a Unicode word-run pattern: (?u), an optional \b, k >= 1
+// copies of \w with a + on the last, an optional \b; else 0.
+function wordRunMinLength(pattern: string): number {
+  const m = /^\(\?u\)(?:\\b)?((?:\\w)+)\+(?:\\b)?$/.exec(pattern);
+  return m ? m[1]!.length / 2 : 0;
 }
 
 // Unpack a STRING tensor [N] or [N, M] into per-row token arrays (empty strings filtered).
@@ -297,17 +324,14 @@ export function executeCountVectorizer(
   publishMatrix(node, out, N, vocab.length, namespace);
 }
 
-// MurmurHash3_x86_32 on raw UTF-8 bytes — matches Spark HashingTF (useNewHashingTF=true, seed=42).
-function murmur3Hash(s: string): number {
-  // Encode string as UTF-8 bytes
-  const bytes: number[] = [];
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 0x80) { bytes.push(c); }
-    else if (c < 0x800) { bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f)); }
-    else { bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f)); }
-  }
-  const c1 = 0xcc9e2d51, c2 = 0x1b873593, seed = 42;
+// MurmurHash3_x86_32 on UTF-8 bytes (Spark's HashingTF uses seed 42,
+// scikit-learn's HashingVectorizer seed 0).
+const utf8 = new TextEncoder();
+
+export function murmur3Hash(s: string, seed = 42): number {
+  // TextEncoder: correct UTF-8 for every code point, surrogate pairs included.
+  const bytes = utf8.encode(s);
+  const c1 = 0xcc9e2d51, c2 = 0x1b873593;
   let h1 = seed | 0;
   const nblocks = Math.floor(bytes.length / 4);
   for (let i = 0; i < nblocks; i++) {
@@ -348,15 +372,31 @@ export function executeHashingVectorizer(
   const attrs = node.attributes ?? [];
   const numFeatures = attrs.find(a => a.name === 'num_features')?.i ?? 262144;
   const binary      = attrs.find(a => a.name === 'binary')?.b ?? false;
+  // scikit-learn: a token whose signed hash is negative counts -1.
+  const alternateSign = attrs.find(a => a.name === 'alternate_sign')?.b ?? false;
+  // A model without hash_function, seed or index_rule predates them (0.1): it
+  // was hashed with MurmurHash3, seed 42 and the non-negative remainder.
+  const hashFn = attrs.find(a => a.name === 'hash_function')?.s ?? 'murmurhash3';
+  if (hashFn !== 'murmurhash3')
+    throw new Error(`HashingVectorizer: hash_function '${hashFn}' is not implemented`);
+  const seed   = attrs.find(a => a.name === 'seed')?.i ?? 42;
+  const absMod = (attrs.find(a => a.name === 'index_rule')?.s ?? 'non_negative_mod') === 'abs_mod';
+  const indexOf = (h: number): number => {
+    if (!absMod) return ((h % numFeatures) + numFeatures) % numFeatures;
+    // scikit-learn: abs(h) % n; for h = INT_MIN, whose abs overflows int32,
+    // (INT_MAX - (n - 1)) % n.
+    if (h === -2147483648) return (2147483647 - (numFeatures - 1)) % numFeatures;
+    return Math.abs(h) % numFeatures;
+  };
 
   const rows = getStringRows(td, N);
   const out  = new Float64Array(N * numFeatures);
   for (let row = 0; row < N; row++) {
     for (const tok of rows[row]) {
-      const h   = murmur3Hash(tok);
-      const idx = ((h % numFeatures) + numFeatures) % numFeatures;
+      const h = murmur3Hash(tok, seed);
+      const idx = indexOf(h);
       if (binary) out[row * numFeatures + idx] = 1;
-      else        out[row * numFeatures + idx] += 1;
+      else        out[row * numFeatures + idx] += alternateSign && h < 0 ? -1 : 1;
     }
   }
   publishMatrix(node, out, N, numFeatures, namespace);
@@ -488,9 +528,7 @@ export function executeDerive(
   // (e.g. FunctionTransformer log applied to whole matrix X)
   if (expr.apply?.arguments?.length === 1) {
     const arg = expr.apply.arguments[0];
-    const fn = expr.apply.function ?? '';
-    const baseName = fn.split('.').pop()?.toLowerCase() ?? '';
-    const mathFn = resolveMathFn(baseName);
+    const mathFn = unaryFunction(expr.apply.function ?? '');
     if (mathFn && arg.ref) {
       const td = namespace.get(arg.ref.value ?? '');
       if (td) {
@@ -504,146 +542,36 @@ export function executeDerive(
     }
   }
 
+  // A matrix first input [N, F]: the expression is evaluated once per column,
+  // that input standing for the column (as omle-runtime's Derive does).
+  const first = inputNames.length ? namespace.get(inputNames[0]!) : undefined;
+  const firstCols = first && first.shape.length >= 2 ? first.shape.slice(1).reduce((a, b) => a * b, 1) : 1;
+  if (first && firstCols > 1 && first.dtype !== 'STRING') {
+    const src = first.data as ArrayLike<number>;
+    const out = new Float64Array(N * firstCols);
+    for (let c = 0; c < firstCols; c++) {
+      const column = new Float64Array(N);
+      for (let r = 0; r < N; r++) column[r] = Number(src[r * firstCols + c]);
+      const scope = new Map(namespace);
+      scope.set(inputNames[0]!, { dtype: 'FLOAT64', shape: [N], data: column });
+      for (let r = 0; r < N; r++) out[r * firstCols + c] = Number(evalExpr(expr, r, scope));
+    }
+    publishMatrix(node, out, N, firstCols, namespace);
+    return;
+  }
+
   // General case: evaluate expression per row → single-column output
   const vals: (number | string)[] = new Array(N);
   for (let row = 0; row < N; row++) vals[row] = evalExpr(expr, row, namespace);
 
-  if (N > 0 && typeof vals[0] === 'string') {
+  if (vals.some(v => typeof v === 'string')) {
     const firstOutput = (node.outputs ?? [])[0];
-    if (firstOutput) namespace.set(firstOutput.name, { dtype: 'STRING', shape: [N], data: vals as string[] });
+    if (firstOutput) namespace.set(firstOutput.name, { dtype: 'STRING', shape: [N], data: vals.map(v => (typeof v === 'string' ? v : '')) });
     return;
   }
   const out = new Float64Array(N);
   for (let i = 0; i < N; i++) out[i] = vals[i] as number;
   publishMatrix(node, out, N, 1, namespace);
-}
-
-function evalExpr(
-  expr: Expression,
-  row: number,
-  namespace: Map<string, TensorData>,
-): number | string {
-  if (expr.literal != null) {
-    const s = expr.literal;
-    if (s.double_value !== undefined) return s.double_value;
-    if (s.float_value !== undefined) return s.float_value;
-    if (s.int_value !== undefined) return s.int_value;
-    if (s.string_value !== undefined) return s.string_value;
-    return NaN;
-  }
-  if (expr.ref != null) {
-    const name = expr.ref.value ?? '';
-    const td = namespace.get(name);
-    if (!td) return NaN;
-    if (td.dtype === 'STRING') return (td.data as string[])[row] ?? '';
-    const data = td.data as Float64Array;
-    const cols = td.shape.length >= 2 ? td.shape.slice(1).reduce((a, b) => a * b, 1) : 1;
-    return data[row * cols] ?? NaN;
-  }
-  if (expr.apply != null) {
-    const fn = expr.apply.function ?? '';
-    const args = expr.apply.arguments ?? [];
-    const baseName = fn.split('.').pop()?.toLowerCase() ?? '';
-
-    // Coalesce — variadic, short-circuit on first non-NaN/non-empty
-    if (baseName === 'coalesce') {
-      for (const arg of args) {
-        const v = evalExpr(arg, row, namespace);
-        if (typeof v === 'string' || !isNaN(v as number)) return v;
-      }
-      return NaN;
-    }
-
-    // Conditional if — evaluate lazily
-    if (baseName === 'if' && args.length === 3) {
-      const cond = evalExpr(args[0], row, namespace);
-      return (cond !== 0 && !isNaN(cond as number))
-        ? evalExpr(args[1], row, namespace)
-        : evalExpr(args[2], row, namespace);
-    }
-
-    // String operations
-    if (baseName === 'lower' && args.length === 1)
-      return String(evalExpr(args[0], row, namespace)).toLowerCase();
-    if (baseName === 'upper' && args.length === 1)
-      return String(evalExpr(args[0], row, namespace)).toUpperCase();
-    if (baseName === 'trim' && args.length === 1)
-      return String(evalExpr(args[0], row, namespace)).trim();
-    if (baseName === 'concat' && args.length === 2)
-      return String(evalExpr(args[0], row, namespace)) + String(evalExpr(args[1], row, namespace));
-    if (baseName === 'substring' && args.length >= 2) {
-      const s = String(evalExpr(args[0], row, namespace));
-      const pos = Number(evalExpr(args[1], row, namespace));
-      const start = Math.max(0, pos - 1);  // SQL uses 1-based positions
-      if (args.length >= 3) {
-        const len = Number(evalExpr(args[2], row, namespace));
-        return s.slice(start, start + len);
-      }
-      return s.slice(start);
-    }
-
-    // Binary functions
-    if (args.length === 2) {
-      const xv = evalExpr(args[0], row, namespace);
-      const yv = evalExpr(args[1], row, namespace);
-      const x = xv as number, y = yv as number;
-      switch (baseName) {
-        case 'add': case 'plus':                    return x + y;
-        case 'subtract': case 'sub': case 'minus':  return x - y;
-        case 'multiply': case 'mul':                return x * y;
-        case 'divide': case 'div':                  return x / y;
-        case 'pow': case 'power':                   return Math.pow(x, y);
-        case 'min':                                 return Math.min(x, y);
-        case 'max':                                 return Math.max(x, y);
-        case 'mod':                                 return x % y;
-        case 'equal':                               return (xv === yv) ? 1 : 0;
-        case 'not_equal':                           return (xv !== yv) ? 1 : 0;
-        case 'less_than':                           return (xv < yv) ? 1 : 0;
-        case 'less_or_equal':                       return (xv <= yv) ? 1 : 0;
-        case 'greater_than':                        return (xv > yv) ? 1 : 0;
-        case 'greater_or_equal':                    return (xv >= yv) ? 1 : 0;
-        case 'and':  return (!isNaN(x) && x !== 0 && !isNaN(y) && y !== 0) ? 1 : 0;
-        case 'or':   return ((!isNaN(x) && x !== 0) || (!isNaN(y) && y !== 0)) ? 1 : 0;
-        default: break;
-      }
-    }
-
-    // Unary
-    if (args.length >= 1) {
-      const xv = evalExpr(args[0], row, namespace);
-      const x = xv as number;
-      const mathFn = resolveMathFn(baseName);
-      if (mathFn) return mathFn(x);
-      if (baseName === 'not')            return (isNaN(x) || x === 0) ? 1 : 0;
-      if (baseName === 'is_missing')     return isNaN(x) ? 1 : 0;
-      if (baseName === 'is_not_missing') return isNaN(x) ? 0 : 1;
-    }
-  }
-  return NaN;
-}
-
-function resolveMathFn(baseName: string): ((x: number) => number) | null {
-  switch (baseName) {
-    case 'log': return Math.log;
-    case 'log2': return Math.log2;
-    case 'log10': return Math.log10;
-    case 'log1p': return x => Math.log(1 + x);
-    case 'exp': return Math.exp;
-    case 'expm1': return x => Math.exp(x) - 1;
-    case 'sqrt': return Math.sqrt;
-    case 'abs': return Math.abs;
-    case 'square': return x => x * x;
-    case 'cbrt': return Math.cbrt;
-    case 'sign': return Math.sign;
-    case 'ceil': return Math.ceil;
-    case 'floor': return Math.floor;
-    case 'round': return Math.round;
-    case 'sigmoid': return x => 1 / (1 + Math.exp(-x));
-    case 'tanh': return Math.tanh;
-    case 'reciprocal': return x => 1 / x;
-    case 'neg': case 'negate': return x => -x;
-    default: return null;
-  }
 }
 
 // ── omle.feature ───────────────────────────────────────────────────────────
@@ -943,6 +871,36 @@ export function executeBucketizer(
   publishMatrix(node, out, N, cols, namespace);
 }
 
+/**
+ * PolynomialFeatures' terms without a powers attribute, as exponent vectors:
+ * the constant once if includeBias, then for each degree d from
+ * max(1, minDegree) to maxDegree every multiset of d input columns (every set
+ * if interactionOnly) as a sorted index tuple, in lexicographic order —
+ * scikit-learn's order: [1, x0, x1, x0², x0·x1, x1²] for two columns.
+ */
+export function polynomialPowers(
+  nf: number, minDegree: number, maxDegree: number, interactionOnly: boolean, includeBias: boolean,
+): number[][] {
+  const out: number[][] = [];
+  if (includeBias) out.push(new Array<number>(nf).fill(0));
+  const idx: number[] = [];
+  const gen = (first: number, remain: number): void => {
+    if (remain === 0) {
+      const e = new Array<number>(nf).fill(0);
+      for (const f of idx) e[f]! += 1;
+      out.push(e);
+      return;
+    }
+    for (let f = first; f < nf; f++) {
+      idx.push(f);
+      gen(interactionOnly ? f + 1 : f, remain - 1);
+      idx.pop();
+    }
+  };
+  for (let d = Math.max(1, minDegree); d <= maxDegree; d++) gen(0, d);
+  return out;
+}
+
 export function executePolynomialFeatures(
   node: Node,
   inputNames: string[],
@@ -950,19 +908,31 @@ export function executePolynomialFeatures(
   N: number,
   resolved: ResolvedModel,
 ): void {
-  const powersAttr = getAttr(node, 'powers');
-  if (!powersAttr) return;
-
-  const powersTd = getTensorData(powersAttr, resolved);
-  if (!powersTd) return;
-
   const { data: inData, cols: inCols } = getMatrixInput(inputNames, namespace, N);
 
-  // powers shape: [n_output_features, n_input_features]
-  const powersShape = powersTd.shape ?? [];
-  const nOut = powersShape[0] ?? 0;
-  const nIn = powersShape[1] ?? inCols;
-  const powers = powersTd.data as Float64Array;
+  // powers [K, F] when present; otherwise scikit-learn's terms in its order.
+  const powersAttr = getAttr(node, 'powers');
+  const powersTd = powersAttr ? getTensorData(powersAttr, resolved) : null;
+  let powers: ArrayLike<number>;
+  let nOut: number;
+  let nIn: number;
+  if (powersTd) {
+    const powersShape = powersTd.shape ?? [];
+    nOut = powersShape[0] ?? 0;
+    nIn = powersShape[1] ?? inCols;
+    powers = powersTd.data as Float64Array;
+  } else {
+    const generated = polynomialPowers(
+      inCols,
+      Number(getAttr(node, 'min_degree')?.i ?? 0),
+      Number(getAttr(node, 'max_degree')?.i ?? 2),
+      getAttr(node, 'interaction_only')?.b ?? false,
+      getAttr(node, 'include_bias')?.b ?? true,
+    );
+    nOut = generated.length;
+    nIn = inCols;
+    powers = generated.flat();
+  }
 
   const out = new Float64Array(N * nOut);
   for (let row = 0; row < N; row++) {
@@ -1054,57 +1024,95 @@ export function executeQuantileTransformer(
   const { data: inData, cols } = getMatrixInput(inputNames, namespace, N);
   const out = new Float64Array(N * cols);
 
-  for (let row = 0; row < N; row++) {
-    for (let fi = 0; fi < cols && fi < nFeatures; fi++) {
-      const x = inData[row * cols + fi];
-      const refs = references;
-      const fiOffset = fi * nQ;
-
-      // Interpolate x in refs[fi, :] to get quantile level
-      let q = interpSearchSorted(refs, fiOffset, nQ, x, quantiles);
-
-      if (outputDist === 'normal') {
-        // Clamp slightly away from 0 and 1 to avoid Infinity
-        q = Math.max(1e-7, Math.min(1 - 1e-7, q));
-        q = probitApprox(q);
-      }
+  // scikit-learn's QuantileTransformer._transform_col, forward, as omle-runtime
+  // has it: the mean of np.interp(x, values, levels) and -np.interp(-x,
+  // -values[::-1], -levels[::-1]) (they differ where values repeat), then the
+  // bounds, then for normal output norm.ppf, clipped. BOUNDS_THRESHOLD is
+  // scikit-learn's.
+  const BOUNDS = 1e-7;
+  const clipMin = ppnd16(BOUNDS - Number.EPSILON), clipMax = ppnd16(1 - (BOUNDS - Number.EPSILON));
+  const toNormal = outputDist === 'normal';
+  const nv = new Float64Array(nQ), nl = new Float64Array(nQ);
+  for (let fi = 0; fi < cols && fi < nFeatures; fi++) {
+    const vals = references.subarray(fi * nQ, fi * nQ + nQ);
+    for (let k = 0; k < nQ; k++) { nv[k] = -vals[nQ - 1 - k]!; nl[k] = -quantiles[nQ - 1 - k]!; }
+    for (let row = 0; row < N; row++) {
+      const x = inData[row * cols + fi]!;
+      if (Number.isNaN(x)) { out[row * cols + fi] = x; continue; }
+      let q = 0.5 * (npInterp(x, vals, quantiles, nQ) - npInterp(-x, nv, nl, nQ));
+      const upper = toNormal ? x + BOUNDS > vals[nQ - 1]! : x === vals[nQ - 1];
+      const lower = toNormal ? x - BOUNDS < vals[0]! : x === vals[0];
+      if (upper) q = 1;
+      if (lower) q = 0;
+      if (toNormal) q = Math.min(clipMax, Math.max(clipMin, ppnd16(q)));
       out[row * cols + fi] = q;
     }
   }
   publishMatrix(node, out, N, cols, namespace);
 }
 
-function interpSearchSorted(
-  xp: Float64Array, xpOffset: number, n: number,
-  x: number,
-  fp: Float64Array,
-): number {
-  if (n === 0) return 0;
-  if (x <= xp[xpOffset]) return fp[0] ?? 0;
-  if (x >= xp[xpOffset + n - 1]) return fp[n - 1] ?? 1;
-  // Binary search
-  let lo = 0, hi = n - 1;
-  while (lo < hi - 1) {
-    const mid = (lo + hi) >> 1;
-    if (xp[xpOffset + mid] <= x) lo = mid; else hi = mid;
+/**
+ * scipy's BSpline evaluation of the k+1 basis functions non-zero at x (its
+ * find_interval and _deBoor_D), derivative order nu in {0, 1}. Returns the
+ * interval l (h[a] is basis function l - k + a), or -1 outside [t[k], t[n]]
+ * without extrapolation.
+ */
+function bsplineNonzero(t: ArrayLike<number>, nT: number, k: number, x: number,
+                        extrapolate: boolean, nu: number, h: Float64Array): number {
+  const n = nT - k - 1;
+  if (!(x >= t[k]! && x <= t[n]!) && !extrapolate) return -1;
+  let l = k;
+  while (l < n - 1 && x >= t[l + 1]!) l++;
+  const hh = new Float64Array(k + 1);
+  h[0] = 1;
+  for (let j = 1; j <= k - nu; j++) {
+    hh.set(h.subarray(0, j));
+    h[0] = 0;
+    for (let m = 1; m <= j; m++) {
+      const xb = t[l + m]!, xa = t[l + m - j]!;
+      if (xb === xa) { h[m] = 0; continue; }
+      const w = hh[m - 1]! / (xb - xa);
+      h[m - 1]! += w * (xb - x);
+      h[m] = w * (x - xa);
+    }
   }
-  const x0 = xp[xpOffset + lo], x1 = xp[xpOffset + hi];
-  const f0 = fp[lo] ?? 0, f1 = fp[hi] ?? 1;
-  const t = x1 !== x0 ? (x - x0) / (x1 - x0) : 0;
-  return f0 + t * (f1 - f0);
+  for (let j = k - nu + 1; j <= k; j++) {
+    hh.set(h.subarray(0, j));
+    h[0] = 0;
+    for (let m = 1; m <= j; m++) {
+      const xb = t[l + m]!, xa = t[l + m - j]!;
+      if (xb === xa) { h[m] = 0; continue; }
+      const w = j * hh[m - 1]! / (xb - xa);
+      h[m - 1]! -= w;
+      h[m] = w;
+    }
+  }
+  return l;
 }
 
-function probitApprox(p: number): number {
-  const a = [2.515517, 0.802853, 0.010328];
-  const b = [1.432788, 0.189269, 0.001308];
-  const sign = p < 0.5 ? -1 : 1;
-  const q = Math.min(p, 1 - p);
-  const t = Math.sqrt(-2 * Math.log(q));
-  const num = a[0] + a[1] * t + a[2] * t * t;
-  const den = 1 + b[0] * t + b[1] * t * t + b[2] * t * t * t;
-  return sign * (t - num / den);
+function bsplineAll(t: ArrayLike<number>, nT: number, k: number, x: number,
+                    extrapolate: boolean, nu: number, nBasis: number): Float64Array {
+  const out = new Float64Array(nBasis);
+  const h = new Float64Array(k + 1);
+  const l = bsplineNonzero(t, nT, k, x, extrapolate, nu, h);
+  if (l < 0) return out.fill(NaN);
+  for (let a = 0; a <= k; a++) {
+    const b = l - k + a;
+    if (b >= 0 && b < nBasis) out[b] = h[a]!;
+  }
+  return out;
 }
 
+/**
+ * scikit-learn's SplineTransformer.transform (as omle-runtime's): inside
+ * [t[degree], t[-degree-1]] the splines; outside, "constant" sets the first
+ * (last) degree columns to their boundary values, "linear" continues them
+ * along their boundary derivative (degree + 1 of them for degree <= 1),
+ * "continue" extends the end polynomials, "periodic" wraps x (its first
+ * degree splines absorbing the wrapped ones), "error" gives null. A missing x
+ * gives null, or zeros with handle_missing = "zeros"; include_bias = false
+ * drops each feature's last spline.
+ */
 export function executeSplineTransformer(
   node: Node,
   inputNames: string[],
@@ -1113,49 +1121,63 @@ export function executeSplineTransformer(
   resolved: ResolvedModel,
 ): void {
   const knotsTd = getTensorData(getAttr(node, 'knots'), resolved);
-  const degree = getAttr(node, 'degree')?.i ?? 3;
+  const degree = Number(getAttr(node, 'degree')?.i ?? 3);
   const includeBias = getAttr(node, 'include_bias')?.b ?? true;
-  const extrapolation = getAttr(node, 'extrapolation')?.s ?? 'constant';
-  if (!knotsTd) return;
+  const mode = getAttr(node, 'extrapolation')?.s ?? 'constant';
+  const zeros = getAttr(node, 'handle_missing')?.s === 'zeros';
+  if (!knotsTd) throw new Error('SplineTransformer: knots are required');
+  if (!['constant', 'linear', 'continue', 'periodic', 'error'].includes(mode))
+    throw new Error(`SplineTransformer: unknown extrapolation '${mode}'`);
 
-  // knots shape: [n_aug_knots, n_features]
-  const knotsShape = knotsTd.shape ?? [];
-  const nAugKnots = knotsShape[0] ?? 0;
-  const nFeaturesKnots = knotsShape[1] ?? 1;
+  const nT = knotsTd.shape?.[0] ?? 0;
+  const nFeaturesKnots = knotsTd.shape?.[1] ?? 1;
   const knotsData = knotsTd.data as Float64Array;
-
-  const nSplines = nAugKnots - degree - 1;  // per feature
-  const nSplineOut = includeBias ? nSplines : nSplines - 1;
+  const n = nT - degree - 1;
+  const periodic = mode === 'periodic';
+  const nSplines = periodic ? n - degree : n;
+  const nOut = includeBias ? nSplines : nSplines - 1;
 
   const { data: inData, cols } = getMatrixInput(inputNames, namespace, N);
-  const outCols = nSplineOut * Math.min(cols, nFeaturesKnots);
+  const nf = Math.min(cols, nFeaturesKnots);
+  const outCols = nOut * nf;
   const out = new Float64Array(N * outCols);
 
-  for (let fi = 0; fi < cols && fi < nFeaturesKnots; fi++) {
-    // Extract knot vector for feature fi: column fi of knots matrix
-    const t = new Float64Array(nAugKnots);
-    for (let k = 0; k < nAugKnots; k++) {
-      t[k] = knotsData[k * nFeaturesKnots + fi];
-    }
-
-    const tMin = t[0], tMax = t[nAugKnots - 1];
-    const outOffset = fi * nSplineOut;
+  for (let fi = 0; fi < nf; fi++) {
+    const t = new Float64Array(nT);
+    for (let q = 0; q < nT; q++) t[q] = knotsData[q * nFeaturesKnots + fi]!;
+    const xmin = t[degree]!, xmax = t[n]!;
+    const fMin = bsplineAll(t, nT, degree, xmin, true, 0, n);
+    const fMax = bsplineAll(t, nT, degree, xmax, true, 0, n);
+    const fpMin = degree >= 1 ? bsplineAll(t, nT, degree, xmin, true, 1, n) : new Float64Array(n);
+    const fpMax = degree >= 1 ? bsplineAll(t, nT, degree, xmax, true, 1, n) : new Float64Array(n);
 
     for (let row = 0; row < N; row++) {
-      let x = inData[row * cols + fi];
-
-      // Handle extrapolation
-      if (extrapolation === 'constant') {
-        x = Math.max(tMin, Math.min(tMax, x));
+      let x = inData[row * cols + fi]!;
+      const spl = new Float64Array(nSplines);
+      if (Number.isNaN(x)) {
+        if (!zeros) spl.fill(NaN);
+      } else if (mode === 'continue' || mode === 'error' || periodic) {
+        if (periodic) {
+          const period = xmax - xmin;
+          x = period > 0 ? xmin + ((((x - xmin) % period) + period) % period) : 0;
+        }
+        const basis = bsplineAll(t, nT, degree, x, mode !== 'error', 0, n);
+        for (let b = 0; b < n; b++) spl[b < nSplines ? b : b - nSplines]! += basis[b]!;
+      } else if (x >= xmin && x <= xmax) {
+        spl.set(bsplineAll(t, nT, degree, x, true, 0, n).subarray(0, nSplines));
+      } else if (mode === 'constant') {
+        for (let j = 0; j < degree && j < nSplines; j++) {
+          if (x < xmin) spl[j] = fMin[j]!;
+          else spl[nSplines - degree + j] = fMax[nSplines - degree + j]!;
+        }
+      } else {
+        const dd = degree <= 1 ? degree + 1 : degree;
+        for (let j = 0; j < dd && j < nSplines; j++) {
+          if (x < xmin) spl[j] = fMin[j]! + (x - xmin) * fpMin[j]!;
+          else { const q = nSplines - 1 - j; spl[q] = fMax[q]! + (x - xmax) * fpMax[q]!; }
+        }
       }
-
-      // Cox-de Boor recursion: compute all B-splines at once
-      const basis = bsplineBasis(x, t, nAugKnots, degree, nSplines);
-
-      const splineStart = includeBias ? 0 : 1;
-      for (let si = 0; si < nSplineOut; si++) {
-        out[row * outCols + outOffset + si] = basis[splineStart + si];
-      }
+      for (let b = 0; b < nOut; b++) out[row * outCols + fi * nOut + b] = spl[b]!;
     }
   }
   publishMatrix(node, out, N, outCols, namespace);
@@ -1180,6 +1202,13 @@ export function executeNormContinuous(
   const { data: inData, cols } = getMatrixInput(inputNames, namespace, N);
   const nFeatures = offsets.length > 1 ? offsets.length - 1 : 1;
   const out = new Float64Array(N * nFeatures);
+  // The spec's default is as_is: extrapolate along the end segments.
+  const treatment = getAttr(node, 'outlier_treatment')?.s ?? 'as_is';
+  const missAttr = getAttr(node, 'map_missing_to');
+  const miss = missAttr?.f64 ?? missAttr?.f32 ?? missAttr?.i ?? NaN;
+  // y on the segment [lo, lo + 1], extended past its ends for as_is.
+  const onSegment = (lo: number, x: number): number =>
+    norm[lo] + (x - orig[lo]) / (orig[lo + 1] - orig[lo]) * (norm[lo + 1] - norm[lo]);
 
   for (let fi = 0; fi < nFeatures; fi++) {
     const start = offsets[fi] ?? 0;
@@ -1188,19 +1217,26 @@ export function executeNormContinuous(
     for (let row = 0; row < N; row++) {
       const x = inData[row * cols + inCol];
       let y: number;
-      if (x <= orig[start]) {
+      if (Number.isNaN(x)) {
+        y = miss;
+      } else if (end - start === 0) {
+        y = x;
+      } else if (end - start === 1) {
         y = norm[start];
-      } else if (x >= orig[end - 1]) {
-        y = norm[end - 1];
+      } else if (x < orig[start] || x > orig[end - 1]) {
+        // Only a value strictly beyond an end breakpoint is an outlier.
+        const below = x < orig[start];
+        if (treatment === 'as_extreme_values') y = norm[below ? start : end - 1];
+        else if (treatment === 'as_missing_values') y = miss;
+        else y = onSegment(below ? start : end - 2, x);
       } else {
-        // Binary search for the interval
+        // Binary search for the segment holding x
         let lo = start, hi = end - 2;
         while (lo < hi) {
           const mid = (lo + hi) >> 1;
           if (orig[mid + 1] <= x) lo = mid + 1; else hi = mid;
         }
-        const t = (x - orig[lo]) / (orig[lo + 1] - orig[lo]);
-        y = norm[lo] + t * (norm[lo + 1] - norm[lo]);
+        y = onSegment(lo, x);
       }
       out[row * nFeatures + fi] = y;
     }
@@ -1215,9 +1251,27 @@ export function executeWeightedSum(
   N: number,
   resolved: ResolvedModel,
 ): void {
-  const weightsTd = getTensorData(getAttr(node, 'weights'), resolved);
-  if (!weightsTd) return;
-  const weights = weightsTd.data as Float64Array;
+  // weights: a tensor, or a float list (as omle-runtime reads it).
+  const weightsAttr = getAttr(node, 'weights');
+  const weightsTd = getTensorData(weightsAttr, resolved);
+  const weights: ArrayLike<number> = weightsTd ? (weightsTd.data as Float64Array)
+    : (weightsAttr?.float64s ?? weightsAttr?.float32s ?? []).map(Number);
+  // Several inputs of one shape: their weighted sum, element by element.
+  if (inputNames.length > 1) {
+    const ins = inputNames.map(n => namespace.get(n));
+    const first = ins[0];
+    if (!first) return;
+    const width = first.shape.length >= 2 ? first.shape.slice(1).reduce((x, y) => x * y, 1) : 1;
+    const sum = new Float64Array(N * width);
+    ins.forEach((t, k) => {
+      const d = t!.data as ArrayLike<number>;
+      const w = weights[k] ?? 1;
+      for (let i = 0; i < N * width; i++) sum[i] = sum[i]! + w * Number(d[i]);
+    });
+    publishMatrix(node, sum, N, width, namespace);
+    return;
+  }
+  if (!weightsTd && !weights.length) return;
   const { data: inData, cols } = getMatrixInput(inputNames, namespace, N);
   const out = new Float64Array(N * cols);
   for (let row = 0; row < N; row++) {
@@ -1237,6 +1291,9 @@ export function executeImputer(
 ): void {
   const fillTd = getTensorData(getAttr(node, 'fill_tensor'), resolved);
   const fills = fillTd ? fillTd.data : new Float64Array(0);
+  // The spec's other form: one scalar fill_value for every column.
+  const fillAttr = getAttr(node, 'fill_value');
+  const fillValue = Number(fillAttr?.f64 ?? fillAttr?.f32 ?? fillAttr?.i ?? 0);
 
   // One wide [N, F] matrix whether the features arrive as a single tensor or
   // as F separate single-column inputs.
@@ -1252,7 +1309,7 @@ export function executeImputer(
   for (let row = 0; row < N; row++) {
     for (let c = 0; c < cols; c++) {
       const v = data[row * cols + c];
-      out[row * cols + c] = isNaN(v) ? Number(fills[c] ?? 0) : v;
+      out[row * cols + c] = isNaN(v) ? Number(fills[c] ?? fillValue) : v;
     }
   }
   publishMatrix(node, out, N, cols, namespace);
@@ -1291,32 +1348,6 @@ export function executePCA(
   publishMatrix(node, out, N, k, namespace);
 }
 
-function bsplineBasis(x: number, t: Float64Array, n: number, degree: number, nSplines: number): Float64Array {
-  // Cox-de Boor algorithm: compute all B-spline basis values at x
-  const b = new Float64Array(n);
-
-  // Degree 0: indicator functions
-  for (let i = 0; i < n - 1; i++) {
-    b[i] = (x >= t[i] && x < t[i + 1]) ? 1 : 0;
-  }
-  // Handle right boundary: last spline should be 1 at t[-1]
-  if (x === t[n - 1]) b[n - degree - 2] = 1;
-
-  // Build up degrees 1..degree
-  for (let d = 1; d <= degree; d++) {
-    for (let i = 0; i < n - d - 1; i++) {
-      const left = t[i + d] - t[i] > 0
-        ? ((x - t[i]) / (t[i + d] - t[i])) * b[i]
-        : 0;
-      const right = t[i + d + 1] - t[i + 1] > 0
-        ? ((t[i + d + 1] - x) / (t[i + d + 1] - t[i + 1])) * b[i + 1]
-        : 0;
-      b[i] = left + right;
-    }
-  }
-
-  return b.slice(0, nSplines);
-}
 
 // ── TruncatedSVD ──────────────────────────────────────────────────────────────
 

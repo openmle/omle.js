@@ -14,6 +14,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "typecheck:tests": "tsc -p tsconfig.test.json",
     "dev": "tsc --watch",
     "test": "vitest run",
     "verify": "npx tsx tools/verify_engine.ts",

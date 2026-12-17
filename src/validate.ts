@@ -5,6 +5,7 @@
 
 import type { OMLEModel, Node, TensorRef, TensorValue, DefineFunction } from './ir.js';
 import { expandNodeInputs, expandFeatures } from './resolve.js';
+import { FORMAT_VERSION } from './proto_descriptor.js';
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -57,10 +58,27 @@ function warn(issues: ValidationIssue[], path: string, message: string) {
   issues.push({ severity: 'warning', path, message });
 }
 
-// The OMLE format is pre-1.0 — omle.proto states "The format is currently
-// pre-1.0" and gives "0.1.0" as its example — so 0.x is what every model in the
-// wild carries. 1.x is accepted ahead of the v1 release.
-const SUPPORTED_MAJORS = new Set([0, 1]);
+/** `MAJOR[.MINOR[.PATCH]]` as numbers, or null; trailing parts default to 0. */
+export function parseFormatVersion(value: string): [number, number, number] | null {
+  if (!/^\d+(\.\d+){0,2}$/.test(value.trim())) return null;
+  const n = value.trim().split('.').map(Number);
+  while (n.length < 3) n.push(0);
+  return [n[0]!, n[1]!, n[2]!];
+}
+
+/**
+ * Whether this library reads a model declaring `value`: the same MAJOR as
+ * FORMAT_VERSION (taken from omle.proto's header) and a MINOR no newer. An older
+ * MINOR keeps its meaning (upgradeModel rewrites what a later MINOR reads
+ * differently). The rule omle/_format.py applies, so the two validators agree.
+ */
+export function isSupportedFormat(value: string): boolean {
+  if (!value) return true;
+  const v = parseFormatVersion(value);
+  const cur = parseFormatVersion(FORMAT_VERSION);
+  if (!v || !cur) return false;
+  return v[0] === cur[0] && v[1] <= cur[1];
+}
 
 function checkMetadata(model: OMLEModel, issues: ValidationIssue[]) {
   const ver = model.metadata?.format_version;
@@ -70,18 +88,19 @@ function checkMetadata(model: OMLEModel, issues: ValidationIssue[]) {
     err(issues, 'metadata.format_version', 'format_version must not be empty');
     return;
   }
-  const [major] = ver.split('.').map(Number);
-  if (!Number.isFinite(major)) {
+  if (!parseFormatVersion(ver)) {
     err(issues, 'metadata.format_version', `Malformed format_version: ${ver}`);
     return;
   }
-  // A warning, not an error: the Python SDK loads any non-empty version, and
-  // erroring here would make the two implementations disagree about one file.
-  if (!SUPPORTED_MAJORS.has(major)) {
+  // A warning, not an error, and only when the model carries no verification
+  // cases: those let a runtime show it reads the model correctly, whatever it
+  // declares. Matches omle/validation.py, so the two agree about every file.
+  if (!isSupportedFormat(ver) && !model.verification) {
     warn(
       issues,
       'metadata.format_version',
-      `Unrecognized major version: ${major} (this build understands 0.x and 1.x)`,
+      `format_version ${ver} is not implemented by this library (${FORMAT_VERSION}), ` +
+        'and the model carries no verification cases to confirm a consumer reads it correctly',
     );
   }
 }
