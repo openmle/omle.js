@@ -345,4 +345,35 @@ describe('tensor entries', () => {
     const out = new Engine(model).run({ c: { dtype: 'STRING', shape: [2], data: ['b', 'a'] } } as never);
     expect(Array.from(out['y']!.data as ArrayLike<number>)).toEqual([0.75, 0.25]);
   });
+  // Two columns, unseen labels taking default_values (Spark's StringIndexer
+  // under handleInvalid='keep'), written as one output per input or as one.
+  const ordinalTwoColumns = (outputs: string[]) => {
+    const model = {
+      inputs: [{ name: 's' }, { name: 't' }], outputs: outputs.map(name => ({ name })),
+      tensor_entries: [
+        { id: 'cats', dense: { type: { dtype: 'STRING', shape: [5] }, string_data: ['a', 'b', 'x', 'y', 'z'] } },
+        { id: 'offs', dense: { type: { dtype: 'INT64', shape: [3] }, int64_data: [0, 2, 5] } },
+        { id: 'vals', dense: { type: { dtype: 'FLOAT64', shape: [5] }, float64_data: [0, 1, 0, 1, 2] } },
+        { id: 'unseen', dense: { type: { dtype: 'FLOAT64', shape: [2] }, float64_data: [2, 3] } }],
+      nodes: [{ name: 'enc', domain: 'omle.feature', op: 'OrdinalEncoder',
+                inputs: [{ name: { value: 's' } }, { name: { value: 't' } }],
+                outputs: outputs.map(name => ({ name })),
+                attributes: [{ name: 'categories', tensor_ref: { id: 'cats' } },
+                             { name: 'category_offsets', tensor_ref: { id: 'offs' } },
+                             { name: 'encoded_values', tensor_ref: { id: 'vals' } },
+                             { name: 'default_values', tensor_ref: { id: 'unseen' } }] }],
+    } as unknown as OMLEModel;
+    return new Engine(model).run({ s: strs([3], ['b', 'a', 'q']), t: strs([3], ['z', 'q', 'x']) } as never);
+  };
+  test('OrdinalEncoder: one output per input', () => {
+    const out = ordinalTwoColumns(['s_idx', 't_idx']);
+    expect(out['s_idx']!.shape).toEqual([3]);
+    expect(Array.from(out['s_idx']!.data as ArrayLike<number>)).toEqual([1, 0, 2]);
+    expect(Array.from(out['t_idx']!.data as ArrayLike<number>)).toEqual([2, 3, 0]);
+  });
+  test('OrdinalEncoder: every input in one output', () => {
+    const out = ordinalTwoColumns(['y']);
+    expect(out['y']!.shape).toEqual([3, 2]);
+    expect(Array.from(out['y']!.data as ArrayLike<number>)).toEqual([1, 2, 0, 3, 2, 0]);
+  });
 });

@@ -719,7 +719,18 @@ function executeOrdinalEncoder(
   }
 
   const outputs = node.outputs ?? [];
-  if (outputs.length > 0) {
+  if (outputs.length > 1) {
+    // One output per input, ys[i] = feature i (its K columns for a multiclass
+    // TargetEncoder), as the spec defines ys. Up to 0.5.1 only outputs[0] was
+    // set, so a node naming more outputs left the rest undefined.
+    for (let fi = 0; fi < numFeatures && fi < outputs.length; fi++) {
+      const col = new Float64Array(N * K);
+      for (let row = 0; row < N; row++) {
+        for (let j = 0; j < K; j++) col[row * K + j] = out[row * width + fi * K + j]!;
+      }
+      namespace.set(outputs[fi].name, { dtype: 'FLOAT64', shape: K === 1 ? [N] : [N, K], data: col });
+    }
+  } else if (outputs.length > 0) {
     namespace.set(outputs[0].name, { dtype: 'FLOAT64', shape: [N, width], data: out });
   }
 }
