@@ -10,7 +10,7 @@ export type NumericArray = Float64Array | Float32Array | Int32Array;
 export interface TensorData {
   dtype: DataType;
   shape: number[];   // e.g. [N, D]; first dim is always batch N
-  data: Float64Array | string[] | boolean[];
+  data: Float64Array | (string | null)[] | boolean[];  // null: a null (missing) string
 }
 
 export function tensorRows(td: TensorData): number {

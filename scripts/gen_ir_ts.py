@@ -99,7 +99,8 @@ FILE_DESC: FileDescriptor = _pb2.DESCRIPTOR
 
 # ── List-wrapper detection ─────────────────────────────────────────────────────
 # Messages with exactly one field named "values" that is REPEATED are transparent
-# array wrappers (flattenListWrappers in io.ts unwraps them at runtime).
+# array wrappers (flattenListWrappers in io.ts unwraps them at runtime). So is a
+# StringList, whose null_indices io.ts folds into the array as null entries.
 
 def _is_repeated(field):
     """Whether a field is repeated.
@@ -115,6 +116,8 @@ def _is_repeated(field):
 
 
 def _list_wrapper_element_ts(msg: Descriptor) -> Optional[str]:
+    if msg.name == "StringList":
+        return "(string | null)"   # null: a null (missing) string
     fields = list(msg.fields)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)

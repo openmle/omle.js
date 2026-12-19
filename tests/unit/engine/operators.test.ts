@@ -35,11 +35,16 @@ describe('omle.core', () => {
 
   test('Identity', () => expect(vals(run('Identity', { x: f64([2], [1, 2]) }))).toEqual([1, 2]));
 
-  test('Cast: integers round half away from zero, float32 rounds', () => {
-    expect(vals(run('Cast', { x: f64([4], [2.5, -2.5, 1.4, NaN]) }, [{ name: 'output_dtype', s: 'INT64' }])))
-      .toEqual([3, -3, 1, NaN]);
-    expect(vals(run('Cast', { x: f64([1], [0.1]) }, [{ name: 'output_dtype', s: 'FLOAT32' }])))
+  test('Cast: integers truncate toward zero, float32 rounds, either case', () => {
+    expect(vals(run('Cast', { x: f64([4], [2.5, -2.5, 1.7, NaN]) }, [{ name: 'output_dtype', s: 'INT64' }])))
+      .toEqual([2, -2, 1, NaN]);
+    expect(vals(run('Cast', { x: f64([1], [0.1]) }, [{ name: 'output_dtype', s: 'float32' }])))
       .toEqual([Math.fround(0.1)]);
+  });
+
+  test('Cast is numeric only', () => {
+    expect(() => run('Cast', { x: strs([1], ['1']) }, [{ name: 'output_dtype', s: 'FLOAT64' }])).toThrow(/STRING/);
+    expect(() => run('Cast', { x: f64([1], [1]) }, [{ name: 'output_dtype', s: 'STRING' }])).toThrow(/output_dtype/);
   });
 
   test('Split along the last dimension', () => {
@@ -118,10 +123,10 @@ describe('omle.feature', () => {
       { name: 'left_closed', ints: [1, 0, 1] }, { name: 'right_closed', ints: [0, 1, 0] },
       { name: 'bin_values', ...tensor([3], [10, 20, 30]) }, { name: 'bin_offsets', ints: [0, 2, 3] },
       { name: 'default_value', f64: -1 }, { name: 'map_missing_to', f64: -9 }, { name: 'output_dtype', s: 'FLOAT64' },
-    ], ['ya', 'yb']);
-    // 1 is at the open end of both of the first column's intervals.
-    expect(vals(o, 'ya')).toEqual([10, -1, 20, -9]);
-    expect(vals(o, 'yb')).toEqual([30, 30, -1, -1]);
+    ], ['y']);
+    // One output, [N, 2]. 1 is at the open end of both of the first column's
+    // intervals.
+    expect(vals(o, 'y')).toEqual([10, 30, -1, 30, 20, -1, -9, -1]);
   });
 
   test('NormDiscrete', () =>
@@ -365,15 +370,101 @@ describe('tensor entries', () => {
     } as unknown as OMLEModel;
     return new Engine(model).run({ s: strs([3], ['b', 'a', 'q']), t: strs([3], ['z', 'q', 'x']) } as never);
   };
-  test('OrdinalEncoder: one output per input', () => {
-    const out = ordinalTwoColumns(['s_idx', 't_idx']);
-    expect(out['s_idx']!.shape).toEqual([3]);
-    expect(Array.from(out['s_idx']!.data as ArrayLike<number>)).toEqual([1, 0, 2]);
-    expect(Array.from(out['t_idx']!.data as ArrayLike<number>)).toEqual([2, 3, 0]);
-  });
   test('OrdinalEncoder: every input in one output', () => {
     const out = ordinalTwoColumns(['y']);
     expect(out['y']!.shape).toEqual([3, 2]);
     expect(Array.from(out['y']!.data as ArrayLike<number>)).toEqual([1, 2, 0, 3, 2, 0]);
+  });
+
+  // Several inputs give one output holding their logical columns in order: one
+  // per [N] input, every column of an [N, D] input. A null matches no category.
+  const columnBesideMatrix = (op: string) => {
+    const cats = op === 'LabelEncoder' ? 'labels' : 'categories';
+    const offs = op === 'LabelEncoder' ? 'label_offsets' : 'category_offsets';
+    const model = {
+      inputs: [{ name: 's' }, { name: 'm' }], outputs: [{ name: 'y' }],
+      nodes: [{ name: 'enc', domain: 'omle.feature', op,
+                inputs: [{ name: { value: 's' } }, { name: { value: 'm' } }],
+                outputs: [{ name: 'y' }],
+                attributes: [
+                  { name: cats, tensor: { type: { dtype: 'STRING', shape: [6] },
+                                          string_data: ['a', 'b', 'x', 'y', 'p', 'q'] } },
+                  { name: offs, tensor: { type: { dtype: 'INT64', shape: [4] }, int64_data: [0, 2, 4, 6] } }] }],
+    } as unknown as OMLEModel;
+    return new Engine(model).run({
+      s: { dtype: 'STRING', shape: [2], data: ['b', null] },
+      m: { dtype: 'STRING', shape: [2, 2], data: ['y', 'p', 'x', 'q'] },
+    } as never)['y']!;
+  };
+  test.each(['OrdinalEncoder', 'LabelEncoder'])('%s: a column beside a matrix, one output', op => {
+    const y = columnBesideMatrix(op);
+    expect(y.shape).toEqual([2, 3]);
+    expect(Array.from(y.data as ArrayLike<number>)).toEqual([1, 1, 0, NaN, 0, 1]);
+  });
+  test('OneHotEncoder: a column beside a matrix, one output', () => {
+    const y = columnBesideMatrix('OneHotEncoder');
+    expect(y.shape).toEqual([2, 6]);
+    expect(Array.from(y.data as ArrayLike<number>)).toEqual([0, 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
+  });
+});
+
+// A null string: kept by the operators that pass, rearrange or map strings, no
+// tokens for a tokenizer, a missing input for NormDiscrete and MapValues.
+describe('null strings', () => {
+  const s = (): In => ({ dtype: 'STRING', shape: [3], data: ['Ab', null, ''] });
+  test.each([
+    ['Lowercase', [], ['ab', null, '']],
+    ['Trim', [], ['Ab', null, '']],
+    ['NormalizeWhitespace', [], ['Ab', null, '']],
+    ['StringReplace', [{ name: 'old', s: 'A' }, { name: 'new', s: 'X' }], ['Xb', null, '']],
+    ['RegexReplace', [{ name: 'pattern', s: 'A' }, { name: 'replacement', s: 'X' }], ['Xb', null, '']],
+  ] as [string, Attribute[], unknown[]][])('%s keeps a null', (op, attrs, want) => {
+    expect(vals(run(op, { s: s() }, attrs))).toEqual(want);
+  });
+
+  test.each(['Tokenizer', 'RegexTokenizer'])('%s: a null gives no tokens', op => {
+    const attrs = op === 'RegexTokenizer' ? [{ name: 'pattern', s: '\\s+' }] : [];
+    const y = run(op, { s: { dtype: 'STRING', shape: [2], data: ['a b', null] } }, attrs as Attribute[]);
+    expect(vals(y)).toEqual(['a', 'b', '', '']);
+  });
+
+  test('Concat, TakeSlots and Split carry strings and nulls', () => {
+    const t: In = { dtype: 'STRING', shape: [3, 2], data: ['p', 'q', 'r', null, '', 'u'] };
+    const c = run('Concat', { s: s(), t });
+    expect(c['y']!.shape).toEqual([3, 3]);
+    expect(vals(c)).toEqual(['Ab', 'p', 'q', null, 'r', null, '', '', 'u']);
+    expect(vals(run('TakeSlots', { s: s(), t }, [{ name: 'indices', ints: [2, 0] }])))
+      .toEqual(['q', 'Ab', null, null, 'u', '']);
+    const o = run('Split', { t }, [{ name: 'sections', ints: [1, 1] }], ['a', 'b']);
+    expect(vals(o, 'b')).toEqual(['q', null, 'u']);
+  });
+
+  test('NormDiscrete and MapValues read a null as missing', () => {
+    expect(vals(run('NormDiscrete', { s: s() }, [{ name: 'value', s: 'Ab' }, { name: 'map_missing_to', f64: 7 }])))
+      .toEqual([1, 7, 0]);
+    const keys = { tensor: { type: { dtype: 'STRING' as const, shape: [2] }, string_data: ['Ab', ''] } };
+    expect(vals(run('MapValues', { s: s() }, [{ name: 'keys', ...keys }, { name: 'values', ...tensor([2], [1, 2]) },
+      { name: 'default_value', f64: -1 }, { name: 'output_dtype', s: 'FLOAT64' }]))).toEqual([1, NaN, 2]);
+  });
+});
+
+describe('MapValues with string values', () => {
+  test('no match and no default_value give null, not ""', () => {
+    const labels = { tensor: { type: { dtype: 'STRING' as const, shape: [2] }, string_data: ['cat', 'dog'] } };
+    expect(vals(run('MapValues', { i: f64([3], [1, 7, NaN]) }, [{ name: 'keys', ...tensor([2], [0, 1]) },
+      { name: 'values', ...labels }, { name: 'map_missing_to', s: '?' }]))).toEqual(['dog', null, '?']);
+  });
+});
+
+describe('NGram and Normalizer', () => {
+  test('NGram: n_min defaults to 1', () => {
+    expect(vals(run('NGram', { s: { dtype: 'STRING', shape: [1, 2], data: ['a', 'b'] } }, [{ name: 'n_max', i: 2 }])))
+      .toEqual(['a', 'b', 'a b']);
+  });
+  test('Normalizer: a NaN makes the row NaN; p and zero_threshold', () => {
+    expect(vals(run('Normalizer', { x: f64([1, 2], [NaN, 3]) }, [{ name: 'norm', s: 'max' }]))).toEqual([NaN, NaN]);
+    expect(vals(run('Normalizer', { x: f64([1, 2], [3, 4]) }, [{ name: 'p', f64: 2 }]))).toEqual([0.6, 0.8]);
+    expect(vals(run('Normalizer', { x: f64([1, 2], [0.3, 0.4]) }, [{ name: 'zero_threshold', f64: 1 }])))
+      .toEqual([0.3, 0.4]);
   });
 });

@@ -1,4 +1,4 @@
-import type { OMLEModel, InputSpec, Feature, TensorType } from '../ir.js';
+import type { OMLEModel, InputSpec, TensorType } from '../ir.js';
 
 export interface InputIssue {
   kind: 'missing' | 'wrong_type' | 'wrong_shape';
@@ -73,22 +73,11 @@ interface SpecEntry {
 }
 
 function buildInputSpecs(model: OMLEModel): SpecEntry[] {
-  if (model.inputs && model.inputs.length > 0) {
-    return model.inputs.map(specFromInputSpec);
-  }
-  const features = model.model_schema?.features ?? [];
-  const named = features.filter((f): f is Feature & { name: string } =>
-    typeof f.name === 'string' && f.name.length > 0,
-  );
-  return named.map(specFromFeature);
+  return (model.inputs ?? []).map(specFromInputSpec);
 }
 
 function specFromInputSpec(inp: InputSpec): SpecEntry {
   return { name: inp.name, dtype: inp.type?.dtype, shape: normShape(inp.type), typeHint: typeHint(inp.type) };
-}
-
-function specFromFeature(feat: Feature & { name: string }): SpecEntry {
-  return { name: feat.name, dtype: feat.type?.dtype, shape: normShape(feat.type), typeHint: typeHint(feat.type) };
 }
 
 // ── Shape normalization ──────────────────────────────────���────────────────────

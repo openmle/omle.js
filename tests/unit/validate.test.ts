@@ -39,9 +39,8 @@ describe('FORMAT_VERSION', () => {
 });
 
 describe('format_version', () => {
-  test('the current version, a later patch, MAJOR.MINOR and every older MINOR are valid', () => {
-    const older = Array.from({ length: MINOR }, (_, m) => `${MAJOR}.${m}.0`);
-    for (const v of [FORMAT_VERSION, `${MAJOR}.${MINOR}.9`, `${MAJOR}.${MINOR}`, ...older]) {
+  test('the current version, a later patch and MAJOR.MINOR are valid', () => {
+    for (const v of [FORMAT_VERSION, `${MAJOR}.${MINOR}.9`, `${MAJOR}.${MINOR}`]) {
       const { result, errors, warnings } = issuesFor(v);
       expect(errors).toEqual([]);
       expect(warnings).toEqual([]);
@@ -49,22 +48,23 @@ describe('format_version', () => {
     }
   });
 
-  test('a newer MINOR or another MAJOR warns, without failing the model', () => {
-    const others = [NEWER_MINOR, NEWER_MAJOR];
-    for (const v of others) {
+  test('before 1.0 any other MINOR or MAJOR is an error: its fields may be numbered otherwise', () => {
+    if (MAJOR !== 0) return;
+    const older = Array.from({ length: MINOR }, (_, m) => `${MAJOR}.${m}.0`);
+    for (const v of [...older, NEWER_MINOR, NEWER_MAJOR]) {
       expect(isSupportedFormat(v)).toBe(false);
-      const { result, errors, warnings } = issuesFor(v);
-      expect(errors).toEqual([]);
-      expect(warnings).toHaveLength(1);
-      expect(warnings[0]?.message).toContain(v);
-      expect(warnings[0]?.message).toContain(FORMAT_VERSION);
-      expect(result.valid).toBe(true);
+      const { result, errors } = issuesFor(v);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]?.message).toContain(v);
+      expect(errors[0]?.message).toContain(FORMAT_VERSION);
+      expect(result.valid).toBe(false);
     }
   });
 
-  test('verification cases silence the version warning', () => {
+  test('before 1.0 verification cases do not rescue another MINOR', () => {
+    if (MAJOR !== 0) return;
     const verification = { cases: [{ inputs: [], expected_outputs: [] }] } as unknown as OMLEModel['verification'];
-    expect(issuesFor(NEWER_MINOR, verification).warnings).toEqual([]);
+    expect(issuesFor(NEWER_MINOR, verification).errors).toHaveLength(1);
   });
 
   test('a malformed version is an error', () => {

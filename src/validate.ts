@@ -5,6 +5,7 @@
 
 import type { OMLEModel, Node, TensorRef, TensorValue, DefineFunction } from './ir.js';
 import { expandNodeInputs, expandFeatures } from './resolve.js';
+import { featureValueNames } from './features.js';
 import { FORMAT_VERSION } from './proto_descriptor.js';
 
 // ── Public types ──────────────────────────────────────────────────────────────
@@ -30,7 +31,7 @@ export function validate(model: OMLEModel): ValidationResult {
   checkMetadata(model, issues);
   checkInputsOutputs(model, issues);
   checkTensorEntries(model, issues);
-  checkModelSchema(model, issues);
+  checkFeatures(model, issues);
   checkNodes(model, issues);
   checkFunctions(model, issues);
   checkOutputResolution(model, issues);
@@ -67,16 +68,17 @@ export function parseFormatVersion(value: string): [number, number, number] | nu
 }
 
 /**
- * Whether this library reads a model declaring `value`: the same MAJOR as
- * FORMAT_VERSION (taken from omle.proto's header) and a MINOR no newer. An older
- * MINOR keeps its meaning (upgradeModel rewrites what a later MINOR reads
- * differently). The rule omle/_format.py applies, so the two validators agree.
+ * Whether this library reads a model declaring `value`, by the rule omle.proto
+ * states (and omle/_format.py applies, so the two validators agree). Before 1.0
+ * (MAJOR 0) every MINOR may renumber fields, so only FORMAT_VERSION's MINOR is
+ * read; from 1.0, the same MAJOR and a MINOR no newer.
  */
 export function isSupportedFormat(value: string): boolean {
   if (!value) return true;
   const v = parseFormatVersion(value);
   const cur = parseFormatVersion(FORMAT_VERSION);
   if (!v || !cur) return false;
+  if (cur[0] === 0) return v[0] === 0 && v[1] === cur[1];
   return v[0] === cur[0] && v[1] <= cur[1];
 }
 
@@ -92,9 +94,16 @@ function checkMetadata(model: OMLEModel, issues: ValidationIssue[]) {
     err(issues, 'metadata.format_version', `Malformed format_version: ${ver}`);
     return;
   }
-  // A warning, not an error, and only when the model carries no verification
-  // cases: those let a runtime show it reads the model correctly, whatever it
-  // declares. Matches omle/validation.py, so the two agree about every file.
+  // Before 1.0 another MINOR may number its fields differently, so nothing in
+  // the document can be trusted, verification cases included: an error.
+  if (!isSupportedFormat(ver) && parseFormatVersion(FORMAT_VERSION)![0] === 0) {
+    err(issues, 'metadata.format_version',
+      `format_version ${ver} is not ${FORMAT_VERSION}: before 1.0 a consumer reads only its own MINOR`);
+    return;
+  }
+  // From 1.0: a warning, not an error, and only when the model carries no
+  // verification cases: those let a runtime show it reads the model correctly,
+  // whatever it declares. Matches omle/validation.py.
   if (!isSupportedFormat(ver) && !model.verification) {
     warn(
       issues,
@@ -145,36 +154,47 @@ function checkTensorEntries(model: OMLEModel, issues: ValidationIssue[]) {
   }
 }
 
-function checkModelSchema(model: OMLEModel, issues: ValidationIssue[]) {
-  const schema = model.model_schema;
-  if (!schema) return;
-
-  const inputNames = new Set((model.inputs ?? []).map(i => i.name));
-  const expanded = expandFeatures(schema.features ?? []);
-  const featureNames = new Set<string>();
-
-  for (const [i, f] of expanded.entries()) {
-    const name = f.name ?? `features[${i}]`;
-    if (!f.name) {
-      err(issues, `model_schema.features[${i}]`, 'Feature must have a name or range');
-    } else if (featureNames.has(f.name)) {
-      err(issues, `model_schema.features[${i}].name`, `Duplicate feature name: ${f.name}`);
-    } else {
-      featureNames.add(f.name);
+/** Rules 4.1-4.3 (an input's features) and 4.6 (target names), as omle/validation.py. */
+function checkFeatures(model: OMLEModel, issues: ValidationIssue[]) {
+  for (const [i, inp] of (model.inputs ?? []).entries()) {
+    const shape = inp.type?.shape ?? [];
+    const column = shape.length <= 1;
+    const width = column ? 1 : Number(shape[shape.length - 1]);
+    const features = inp.features ?? [];
+    if (column && features.length > 1) {
+      err(issues, `inputs[${i}].features`, `An [N] input has at most one feature, got ${features.length}`);
     }
-    const source = f.source ?? f.name;
-    if (source && !inputNames.has(source)) {
-      warn(issues, `model_schema.features[${i}].source`,
-        `Feature "${name}" source "${source}" does not match any InputSpec`);
+    const seen = new Set<string>();
+    for (const [j, f] of features.entries()) {
+      const path = `inputs[${i}].features[${j}]`;
+      if (column) {
+        if (f.name || f.range) {
+          err(issues, path, `The feature of [N] input ${inp.name} sets no name or range: its name is the input's`);
+        }
+        continue;
+      }
+      const expanded = expandFeatures([f]);
+      if (expanded.length === 0) {
+        err(issues, path, 'Feature has no name or range set');
+        continue;
+      }
+      for (const e of expanded) {
+        if (seen.has(e.name!)) err(issues, path, `Duplicate feature name: ${e.name}`);
+        seen.add(e.name!);
+      }
+      const start = f.index ?? 0;
+      if (width > 0 && (start < 0 || start + expanded.length > width)) {
+        err(issues, `${path}.index`,
+          `Feature columns ${start}..${start + expanded.length - 1} fall outside input ${inp.name}'s ${width} columns`);
+      }
     }
   }
-
   const targetNames = new Set<string>();
-  for (const [i, t] of (schema.targets ?? []).entries()) {
+  for (const [i, t] of (model.targets ?? []).entries()) {
     if (!t.name) {
-      err(issues, `model_schema.targets[${i}].name`, 'Target name is required');
+      err(issues, `targets[${i}].name`, 'Target name is required');
     } else if (targetNames.has(t.name)) {
-      err(issues, `model_schema.targets[${i}].name`, `Duplicate target name: ${t.name}`);
+      err(issues, `targets[${i}].name`, `Duplicate target name: ${t.name}`);
     } else {
       targetNames.add(t.name);
     }
@@ -185,13 +205,8 @@ function checkNodes(model: OMLEModel, issues: ValidationIssue[]) {
   const tensorIds = new Set((model.tensor_entries ?? []).map(e => e.id));
   const available = new Set((model.inputs ?? []).map(i => i.name));
 
-  // Add schema feature names
-  const schema = model.model_schema;
-  if (schema?.features) {
-    for (const f of expandFeatures(schema.features)) {
-      if (f.name) available.add(f.name);
-    }
-  }
+  // A matrix input's feature names
+  for (const name of featureValueNames(model)) available.add(name);
 
   const nodeNames = new Set<string>();
   for (const [i, node] of (model.nodes ?? []).entries()) {
@@ -370,12 +385,7 @@ function checkFunctionCycles(fns: DefineFunction[], issues: ValidationIssue[]) {
 
 function checkOutputResolution(model: OMLEModel, issues: ValidationIssue[]) {
   const available = new Set((model.inputs ?? []).map(i => i.name));
-  const schema = model.model_schema;
-  if (schema?.features) {
-    for (const f of expandFeatures(schema.features)) {
-      if (f.name) available.add(f.name);
-    }
-  }
+  for (const name of featureValueNames(model)) available.add(name);
   for (const node of model.nodes ?? []) {
     for (const out of node.outputs ?? []) {
       if (out.name) available.add(out.name);

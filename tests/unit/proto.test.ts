@@ -49,9 +49,9 @@ describe('fromProtoBinary', () => {
 
   test('DiscreteDomain.values stays structured, not collapsed', () => {
     const decoded = fromProtoBinary(encode({
-      model_schema: {
+      inputs: [{
+        name: 'f',
         features: [{
-          name: 'f',
           // DomainValue wraps a Scalar in its `value` field.
           domain: {
             discrete: {
@@ -59,9 +59,9 @@ describe('fromProtoBinary', () => {
             },
           },
         }],
-      },
+      }],
     }));
-    const values = decoded.model_schema?.features?.[0]?.domain?.discrete?.values;
+    const values = decoded.inputs?.[0]?.features?.[0]?.domain?.discrete?.values;
     expect(values).toHaveLength(2);
     expect(values?.[0]?.value?.string_value).toBe('a');
   });

@@ -23,6 +23,14 @@ function flattenListWrappers(val: unknown): unknown {
   if (Array.isArray(val)) return val.map(flattenListWrappers);
   const obj = val as Record<string, unknown>;
   const keys = Object.keys(obj);
+  // A StringList with null strings: { values, null_indices }. Each listed
+  // position is a null (missing) string, distinct from "".
+  if (keys.length === 2 && keys.includes('values') && keys.includes('null_indices')
+      && Array.isArray(obj['values']) && Array.isArray(obj['null_indices'])) {
+    const arr: (string | null)[] = (obj['values'] as unknown[]).map(v => (v === null ? null : String(v)));
+    for (const i of obj['null_indices'] as unknown[]) arr[Number(i)] = null;
+    return arr;
+  }
   if (keys.length === 1 && keys[0] === 'values' && Array.isArray(obj['values'])) {
     const arr = obj['values'] as unknown[];
     // Only collapse proto scalar list-wrappers (e.g. float32_data: {values: [1,2,3]}).
