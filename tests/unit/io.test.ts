@@ -42,18 +42,18 @@ describe('fromJSON', () => {
     // DomainValue messages must stay as objects, not be unwrapped
     const domainValues = [{ value: 'a' }, { value: 'b' }];
     const model = fromJSON({
-      model_schema: {
+      inputs: [{
+        name: 'f',
         features: [{
-          name: 'f',
           domain: {
             discrete: {
               values: domainValues,
             },
           },
         }],
-      },
+      }],
     });
-    const disc = model.model_schema?.features?.[0]?.domain?.discrete;
+    const disc = model.inputs?.[0]?.features?.[0]?.domain?.discrete;
     expect(disc?.values).toEqual(domainValues);
   });
 

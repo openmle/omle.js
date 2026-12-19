@@ -10,10 +10,6 @@ function model(inputs: OMLEModel['inputs']): OMLEModel {
   return { inputs };
 }
 
-function modelWithFeatures(features: OMLEModel['model_schema']): OMLEModel {
-  return { model_schema: features };
-}
-
 // ── No declared inputs → always valid ────────────────────────────────────────
 
 describe('validateInputs — no declared inputs', () => {
@@ -134,22 +130,5 @@ describe('validateInputs — shape', () => {
     const result = validateInputs(m, { x: 5 });
     expect(result.valid).toBe(false);
     expect(result.issues[0].kind).toBe('wrong_shape');
-  });
-});
-
-// ── model_schema.features fallback ───────────────────────────────────────────
-
-describe('validateInputs — model_schema.features fallback', () => {
-  test('validates named features when model.inputs is absent', () => {
-    const m = modelWithFeatures({
-      features: [
-        { name: 'age',    type: { dtype: 'FLOAT64', shape: [] } },
-        { name: 'income', type: { dtype: 'FLOAT64', shape: [] } },
-      ],
-    });
-    expect(validateInputs(m, { age: 30, income: 50000 }).valid).toBe(true);
-    const result = validateInputs(m, { age: 30 });
-    expect(result.valid).toBe(false);
-    expect(result.issues[0].name).toBe('income');
   });
 });

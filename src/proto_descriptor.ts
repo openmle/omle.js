@@ -7,7 +7,7 @@
 import type { INamespace } from 'protobufjs/light.js';
 
 /** The OMLE format version this schema defines, from omle.proto's header. */
-export const FORMAT_VERSION = "0.2.0";
+export const FORMAT_VERSION = "0.6.0";
 
 export const protoDescriptor = {
   "nested": {
@@ -39,8 +39,9 @@ export const protoDescriptor = {
               "type": "OutputSpec",
               "id": 5
             },
-            "model_schema": {
-              "type": "ModelSchema",
+            "targets": {
+              "rule": "repeated",
+              "type": "Target",
               "id": 6
             },
             "nodes": {
@@ -253,6 +254,11 @@ export const protoDescriptor = {
               "type": "string",
               "id": 3
             },
+            "features": {
+              "rule": "repeated",
+              "type": "Feature",
+              "id": 4
+            },
             "attributes": {
               "keyType": "string",
               "type": "string",
@@ -305,32 +311,14 @@ export const protoDescriptor = {
               "type": "Scalar",
               "id": 2
             },
-            "segment_id": {
-              "type": "string",
-              "id": 3
-            },
             "rank": {
               "type": "int32",
-              "id": 4
+              "id": 3
             },
             "attributes": {
               "keyType": "string",
               "type": "string",
               "id": 20
-            }
-          }
-        },
-        "ModelSchema": {
-          "fields": {
-            "features": {
-              "rule": "repeated",
-              "type": "Feature",
-              "id": 1
-            },
-            "targets": {
-              "rule": "repeated",
-              "type": "Target",
-              "id": 2
             }
           }
         },
@@ -376,45 +364,37 @@ export const protoDescriptor = {
               "type": "string",
               "id": 3
             },
-            "type": {
-              "type": "TensorType",
-              "id": 4
-            },
             "measure_level": {
               "type": "MeasureLevel",
-              "id": 5
-            },
-            "source": {
-              "type": "string",
-              "id": 6
+              "id": 4
             },
             "index": {
               "type": "int32",
-              "id": 7
+              "id": 5
             },
             "missing_value_policy": {
               "type": "MissingValuePolicy",
-              "id": 8
+              "id": 6
             },
             "missing_replacement_value": {
               "type": "Scalar",
-              "id": 9
+              "id": 7
             },
             "invalid_value_policy": {
               "type": "InvalidValuePolicy",
-              "id": 10
+              "id": 8
             },
             "invalid_replacement_value": {
               "type": "Scalar",
-              "id": 11
+              "id": 9
             },
             "outlier_value_policy": {
               "type": "OutlierValuePolicy",
-              "id": 12
+              "id": 10
             },
             "domain": {
               "type": "ValueDomain",
-              "id": 13
+              "id": 11
             },
             "attributes": {
               "keyType": "string",
@@ -558,17 +538,13 @@ export const protoDescriptor = {
               "type": "Scalar",
               "id": 1
             },
-            "original_value": {
-              "type": "Scalar",
-              "id": 2
-            },
-            "display_name": {
+            "description": {
               "type": "string",
-              "id": 3
+              "id": 2
             },
             "property": {
               "type": "ValueProperty",
-              "id": 4
+              "id": 3
             }
           },
           "nested": {
@@ -636,6 +612,11 @@ export const protoDescriptor = {
               "rule": "repeated",
               "type": "string",
               "id": 1
+            },
+            "null_indices": {
+              "rule": "repeated",
+              "type": "int64",
+              "id": 2
             }
           }
         },
@@ -1834,11 +1815,6 @@ export const protoDescriptor = {
         },
         "SVM": {
           "oneofs": {
-            "_multiclass_strategy": {
-              "oneof": [
-                "multiclass_strategy"
-              ]
-            },
             "implementation": {
               "oneof": [
                 "linear",
@@ -1851,13 +1827,6 @@ export const protoDescriptor = {
               "type": "TaskType",
               "id": 1
             },
-            "multiclass_strategy": {
-              "type": "MulticlassStrategy",
-              "id": 3,
-              "options": {
-                "proto3_optional": true
-              }
-            },
             "linear": {
               "type": "LinearSVM",
               "id": 10
@@ -1869,15 +1838,6 @@ export const protoDescriptor = {
             "post_transform": {
               "type": "PostTransform",
               "id": 20
-            }
-          },
-          "nested": {
-            "MulticlassStrategy": {
-              "values": {
-                "MULTICLASS_STRATEGY_UNSPECIFIED": 0,
-                "ONE_VS_REST": 1,
-                "ONE_VS_ONE": 2
-              }
             }
           }
         },

@@ -74,9 +74,6 @@ export type CovarianceType =
 export type Factorization =
   | 'FACTORIZATION_UNSPECIFIED' | 'CHOLESKY' | 'EIGEN_PSEUDO_INVERSE';
 
-export type SVMMulticlassStrategy =
-  | 'MULTICLASS_STRATEGY_UNSPECIFIED' | 'ONE_VS_REST' | 'ONE_VS_ONE';
-
 export type KernelType =
   | 'KERNEL_TYPE_UNSPECIFIED' | 'LINEAR' | 'POLY' | 'RBF' | 'SIGMOID';
 
@@ -97,7 +94,7 @@ export interface OMLEModel {
   function_imports?: NamespaceImport[];
   inputs?: InputSpec[];
   outputs?: OutputSpec[];
-  model_schema?: ModelSchema;
+  targets?: Target[];
   nodes?: Node[];
   verification?: ModelVerification;
   warmup?: RuntimeWarmup;
@@ -143,6 +140,7 @@ export interface InputSpec {
   name: string;
   type?: TensorType;
   description?: string;
+  features?: Feature[];
   attributes?: Record<string, string>;
 }
 
@@ -159,14 +157,8 @@ export interface OutputSpec {
 export interface OutputBinding {
   target_name?: string;
   values?: Scalar[];
-  segment_id?: string;
   rank?: number;
   attributes?: Record<string, string>;
-}
-
-export interface ModelSchema {
-  features?: Feature[];
-  targets?: Target[];
 }
 
 export interface NameRange {
@@ -181,9 +173,7 @@ export interface Feature {
   name?: string;
   range?: NameRange;
   description?: string;
-  type?: TensorType;
   measure_level?: MeasureLevel;
-  source?: string;
   index?: number;
   missing_value_policy?: MissingValuePolicy;
   missing_replacement_value?: Scalar;
@@ -226,8 +216,7 @@ export interface DiscreteDomain {
 
 export interface DomainValue {
   value?: Scalar;
-  original_value?: Scalar;
-  display_name?: string;
+  description?: string;
   property?: DomainValueProperty;
 }
 
@@ -245,7 +234,7 @@ export interface Tensor {
   float64_data?: number[];
   int32_data?: number[];
   int64_data?: number[];
-  string_data?: string[];
+  string_data?: (string | null)[];
   bytes_data?: string[];
   bool_data?: boolean[];
 }
@@ -266,7 +255,7 @@ export interface CSRMatrix {
   float64_data?: number[];
   int32_data?: number[];
   int64_data?: number[];
-  string_data?: string[];
+  string_data?: (string | null)[];
 }
 
 export interface TensorEntry {
@@ -407,7 +396,7 @@ export interface Attribute {
   ints?: number[];
   float32s?: number[];
   float64s?: number[];
-  strings?: string[];
+  strings?: (string | null)[];
   bools?: boolean[];
   tensor_ref?: TensorRef;
   tensor?: Tensor;
@@ -522,8 +511,6 @@ export interface GaussianMixtureClustering {
 
 export interface SVM {
   task_type?: TaskType;
-  // _multiclass_strategy oneof
-  multiclass_strategy?: SVMMulticlassStrategy;
   // implementation oneof
   linear?: LinearSVM;
   kernel?: KernelSVM;

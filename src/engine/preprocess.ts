@@ -64,10 +64,16 @@ function getMatrixInput(
  * as stored -- narrowing "male" to NaN meant no category ever matched and the
  * encoder emitted an all-zero row.
  */
-function getMatrixCells(
+/** A fitted text table (stop words, a vocabulary, column names) as strings:
+ * those hold no missing entries, and a null among them reads as "". */
+function textList(data: ArrayLike<unknown>): string[] {
+  return Array.from(data, v => (v === null || v === undefined ? '' : String(v)));
+}
+
+export function getMatrixCells(
   inputNames: string[],
   namespace: Map<string, TensorData>,
-): { cell: (row: number, col: number) => number | string; cols: number } {
+): { cell: (row: number, col: number) => number | string | null; cols: number } {
   const parts: { data: ArrayLike<unknown>; cols: number }[] = [];
   const partOfCol: number[] = [];
   const colInPart: number[] = [];
@@ -82,11 +88,12 @@ function getMatrixCells(
       colInPart.push(c);
     }
   }
-  const cell = (row: number, col: number): number | string => {
+  const cell = (row: number, col: number): number | string | null => {
     const pi = partOfCol[col];
     if (pi === undefined) return NaN;
     const p = parts[pi];
     const v = p.data[row * p.cols + colInPart[col]];
+    if (v === null || v === undefined) return null;  // a null (missing) string
     return typeof v === 'string' ? v : Number(v);
   };
   return { cell, cols: partOfCol.length };
@@ -99,19 +106,9 @@ function publishMatrix(
   cols: number,
   namespace: Map<string, TensorData>,
 ): void {
-  const outputs = node.outputs ?? [];
-  if (outputs.length >= cols && cols > 1) {
-    // Multi-output: publish each column to its own named output
-    for (let ci = 0; ci < cols; ci++) {
-      const col = new Float64Array(N);
-      for (let row = 0; row < N; row++) col[row] = data[row * cols + ci];
-      const outName = outputs[ci]?.name;
-      if (outName) namespace.set(outName, { dtype: 'FLOAT64', shape: [N], data: col });
-    }
-  } else {
-    const out = outputs[0];
-    if (out) namespace.set(out.name, { dtype: 'FLOAT64', shape: cols === 1 ? [N] : [N, cols], data });
-  }
+  // One output, however many inputs: their logical columns side by side.
+  const out = (node.outputs ?? [])[0];
+  if (out) namespace.set(out.name, { dtype: 'FLOAT64', shape: cols === 1 ? [N] : [N, cols], data });
 }
 
 // ── omle.text ─────────────────────────────────────────────────────────────
@@ -128,8 +125,9 @@ export function executeTokenizer(
 
   const lowercase = (node.attributes ?? []).find(a => a.name === 'lowercase')?.b ?? true;
   // Splits on ASCII whitespace only, Java's \s, as Spark does.
-  const tokenized = strings.map(s =>
-    (lowercase ? s.toLowerCase() : s).split(/[ \t\n\v\f\r]+/).filter(t => t.length > 0));
+  // A null (missing) string gives no tokens.
+  const tokenized = strings.map(s => s === null || s === undefined ? []
+    : (lowercase ? s.toLowerCase() : s).split(/[ \t\n\v\f\r]+/).filter(t => t.length > 0));
   const maxLen = tokenized.reduce((m, toks) => Math.max(m, toks.length), 0);
 
   const out: string[] = [];
@@ -177,6 +175,7 @@ export function executeRegexTokenizer(
   const re = wordRun > 0 ? /[\p{L}\p{N}_]+/gu : compile('g');
 
   const tokenized = strings.map(s => {
+    if (s === null || s === undefined) return [];  // a null gives no tokens
     const text = lowercase ? s.toLowerCase() : s;
     const toks = gaps ? text.split(re) : (text.match(re) ?? []);
     return toks.filter(t => codePoints(t) >= Math.max(minLen, wordRun));
@@ -250,7 +249,7 @@ export function executeNGram(
 ): void {
   const td = namespace.get(inputNames[0]);
   if (!td) return;
-  const nMin = (node.attributes ?? []).find(a => a.name === 'n_min')?.i ?? 2;
+  const nMin = (node.attributes ?? []).find(a => a.name === 'n_min')?.i ?? 1;
   const nMax = (node.attributes ?? []).find(a => a.name === 'n_max')?.i ?? nMin;
   const rows = getStringRows(td, N);
 
@@ -278,8 +277,8 @@ export function executeStopWordsRemover(
   const stopAttr = (node.attributes ?? []).find(a => a.name === 'stop_words');
   const stopTd = getTensorData(stopAttr, resolved);
   const stopWords: string[] = stopTd
-    ? (stopTd.data as string[])
-    : (stopAttr?.strings ?? []);
+    ? textList(stopTd.data)
+    : textList(stopAttr?.strings ?? []);
   const caseSensitive = (node.attributes ?? []).find(a => a.name === 'case_sensitive')?.b ?? false;
 
   const stopSet = new Set(caseSensitive ? stopWords : stopWords.map(w => w.toLowerCase()));
@@ -302,8 +301,8 @@ export function executeCountVectorizer(
   const vocabAttr = (node.attributes ?? []).find(a => a.name === 'vocabulary');
   const vocabTd = getTensorData(vocabAttr, resolved);
   const vocab: string[] = vocabTd
-    ? (vocabTd.data as string[])
-    : (vocabAttr?.strings ?? []);
+    ? textList(vocabTd.data)
+    : textList(vocabAttr?.strings ?? []);
   if (vocab.length === 0) return;
   const binary = (node.attributes ?? []).find(a => a.name === 'binary')?.b ?? false;
 
@@ -437,7 +436,7 @@ export function executeWord2Vec(
   const attrs  = node.attributes ?? [];
   const vocabAttr = attrs.find(a => a.name === 'vocabulary');
   const vocabTd   = getTensorData(vocabAttr, resolved);
-  const vocab: string[] = vocabTd ? (vocabTd.data as string[]) : (vocabAttr?.strings ?? []);
+  const vocab: string[] = vocabTd ? textList(vocabTd.data) : textList(vocabAttr?.strings ?? []);
   const embTd = getTensorData(attrs.find(a => a.name === 'embeddings'), resolved);
   if (!embTd || vocab.length === 0) return;
   const emb    = embTd.data as Float64Array;
@@ -470,13 +469,13 @@ export function executeTakeSlots(
   // The composite executor populates the namespace with individual schema feature
   // entries so that string-keyed TakeSlots (from ColumnTransformer) can find them.
   const namesAttr = getAttr(node, 'names');
-  const names: string[] = namesAttr?.strings ?? [];
+  const names: string[] = textList(namesAttr?.strings ?? []);
   if (names.length > 0) {
     const outCols = names.length;
     const out = new Float64Array(N * outCols);
     for (let ci = 0; ci < outCols; ci++) {
       const td = namespace.get(names[ci]);
-      if (!td) continue;
+      if (!td) throw new Error(`TakeSlots "${node.name}": unknown column "${names[ci]}"`);
       const src = td.data as Float64Array;
       const srcCols = tensorCols(td);
       for (let row = 0; row < N; row++) {
@@ -490,6 +489,15 @@ export function executeTakeSlots(
   // Index-based selection.
   const indices: number[] = getAttr(node, 'indices')?.ints ?? [];
   if (indices.length === 0) return;
+  // A missing input would shift later slots or silently produce NaNs.
+  for (const name of inputNames) {
+    if (!namespace.has(name)) throw new Error(`TakeSlots "${node.name}": unknown input "${name}"`);
+  }
+  if (namespace.get(inputNames[0]!)?.dtype === 'STRING') {
+    const { data, cols } = gatherStrings('TakeSlots', inputNames, namespace, N, indices);
+    publishStrings(node, data, N, cols, namespace);
+    return;
+  }
 
   const { data: inData, cols: inCols } = getMatrixInput(inputNames, namespace, N);
   const outCols = indices.length;
@@ -503,12 +511,38 @@ export function executeTakeSlots(
   publishMatrix(node, out, N, outCols, namespace);
 }
 
+/** STRING logical columns side by side, or the ones `pick` lists; nulls kept. */
+function gatherStrings(op: string, inputNames: string[], namespace: Map<string, TensorData>,
+                       N: number, pick?: number[]): { data: (string | null)[]; cols: number } {
+  if (!inputNames.every(n => namespace.get(n)?.dtype === 'STRING'))
+    throw new Error(`omle.core/${op}: its inputs must all be strings or all numeric`);
+  const { cell, cols } = getMatrixCells(inputNames, namespace);
+  const sel = pick ?? Array.from({ length: cols }, (_, i) => i);
+  for (const f of sel) if (f < 0 || f >= cols) throw new Error(`omle.core/${op}: slot ${f} is out of range`);
+  const data: (string | null)[] = new Array(N * sel.length);
+  for (let r = 0; r < N; r++) {
+    sel.forEach((f, j) => { const v = cell(r, f); data[r * sel.length + j] = v === null ? null : String(v); });
+  }
+  return { data, cols: sel.length };
+}
+
+function publishStrings(node: Node, data: (string | null)[], N: number, cols: number,
+                        namespace: Map<string, TensorData>): void {
+  const out = (node.outputs ?? [])[0];
+  if (out) namespace.set(out.name, { dtype: 'STRING', shape: cols === 1 ? [N] : [N, cols], data });
+}
+
 export function executeConcat(
   node: Node,
   inputNames: string[],
   namespace: Map<string, TensorData>,
   N: number,
 ): void {
+  if (namespace.get(inputNames[0]!)?.dtype === 'STRING') {
+    const { data, cols } = gatherStrings('Concat', inputNames, namespace, N);
+    publishStrings(node, data, N, cols, namespace);
+    return;
+  }
   const { data, cols } = getMatrixInput(inputNames, namespace, N);
   publishMatrix(node, data, N, cols, namespace);
 }
@@ -682,23 +716,33 @@ export function executeNormalizer(
   N: number,
 ): void {
   const normType = getAttr(node, 'norm')?.s ?? 'l2';
+  const pAttr = getAttr(node, 'p');
+  const pGiven = pAttr ? Number(pAttr.f64 ?? pAttr.f32 ?? pAttr.i) : NaN;
+  if (pAttr && !(pGiven >= 1)) throw new Error(`omle.feature/Normalizer: p must be >= 1, got ${pGiven}`);
+  const zt = getAttr(node, 'zero_threshold');
+  const zeroThreshold = zt ? Number(zt.f64 ?? zt.f32 ?? zt.i ?? 0) : 0;
+  const p = pAttr ? pGiven : normType === 'l1' ? 1 : normType === 'max' ? Infinity : 2;
   const { data: inData, cols } = getMatrixInput(inputNames, namespace, N);
   const out = new Float64Array(N * cols);
 
   for (let row = 0; row < N; row++) {
     const base = row * cols;
+    // A NaN makes the norm NaN, and the row then NaN, as omle-runtime has it.
     let norm = 0;
-    if (normType === 'l1') {
+    if (p === 1) {
       for (let c = 0; c < cols; c++) norm += Math.abs(inData[base + c]);
-    } else if (normType === 'max') {
-      for (let c = 0; c < cols; c++) norm = Math.max(norm, Math.abs(inData[base + c]));
-    } else {
-      // l2 (default)
+    } else if (p === 2) {
       for (let c = 0; c < cols; c++) norm += inData[base + c] ** 2;
       norm = Math.sqrt(norm);
+    } else if (p === Infinity) {
+      for (let c = 0; c < cols; c++) norm = Math.max(norm, Math.abs(inData[base + c]));
+    } else {
+      for (let c = 0; c < cols; c++) norm += Math.abs(inData[base + c]) ** p;
+      norm = norm ** (1 / p);
     }
-    const inv = norm > 0 ? 1 / norm : 0;
-    for (let c = 0; c < cols; c++) out[base + c] = inData[base + c] * inv;
+    // A norm of 0, or below zero_threshold, leaves the row unchanged.
+    const keep = norm === 0 || norm < zeroThreshold;
+    for (let c = 0; c < cols; c++) out[base + c] = keep ? inData[base + c] : inData[base + c] / norm;
   }
   publishMatrix(node, out, N, cols, namespace);
 }
@@ -742,49 +786,40 @@ export function executeOneHotEncoder(
   }
   const outCols = featCats.reduce((s, c) => s + c, 0);
 
-  const outputs = node.outputs ?? [];
-  const onePerOutput = outputs.length >= nFeatures;
-
-  const combined = onePerOutput ? null : new Float64Array(N * outCols);
+  // One output: each logical column's indicator block, side by side.
+  const combined = new Float64Array(N * outCols);
   let outBase = 0;
 
   for (let fi = 0; fi < nFeatures; fi++) {
     const start = offsets[fi] ?? 0;
     const end = offsets[fi + 1] ?? categories.length;
     const keep = featCats[fi];
-
-    if (onePerOutput) {
-      const col = new Float64Array(N * keep);
-      for (let row = 0; row < N; row++) {
-        const catIdx = matchCategory(cell(row, fi), categories, start, end);
-        if (catIdx >= 0) {
-          const c = catIdx - start;
-          if (c < keep) col[row * keep + c] = 1;
-        }
-      }
-      const outName = outputs[fi]?.name;
-      if (outName) namespace.set(outName, { dtype: 'FLOAT64', shape: keep === 1 ? [N] : [N, keep], data: col });
-    } else {
-      for (let row = 0; row < N; row++) {
-        const catIdx = matchCategory(cell(row, fi), categories, start, end);
-        if (catIdx >= 0) {
-          const c = catIdx - start;
-          if (c < keep) combined![row * outCols + outBase + c] = 1;
-        }
+    for (let row = 0; row < N; row++) {
+      const catIdx = matchCategory(cell(row, fi), categories, start, end);
+      if (catIdx >= 0) {
+        const c = catIdx - start;
+        if (c < keep) combined[row * outCols + outBase + c] = 1;
       }
     }
     outBase += keep;
   }
 
-  if (!onePerOutput) publishMatrix(node, combined!, N, outCols, namespace);
+  publishMatrix(node, combined, N, outCols, namespace);
 }
 
-function matchCategory(
-  val: number | string,
+export function matchCategory(
+  val: number | string | null,
   cats: ArrayLike<unknown>,
   start: number,
   end: number,
 ): number {
+  // A null string matches only a null category, how a framework that learns
+  // missing as a category records it; otherwise it is unseen.
+  if (val === null) {
+    for (let i = start; i < end; i++) if (cats[i] === null) return i;
+    return -1;
+  }
+
   // Categories arrive either as a string list or as a numeric tensor -- an
   // INT64 `categories` tensor decodes to numbers. The previous version was
   // typed `cats: string[]`, stringified the probe and compared with ===, so a
@@ -1295,15 +1330,28 @@ export function executeImputer(
   const fillAttr = getAttr(node, 'fill_value');
   const fillValue = Number(fillAttr?.f64 ?? fillAttr?.f32 ?? fillAttr?.i ?? 0);
 
-  // One wide [N, F] matrix whether the features arrive as a single tensor or
-  // as F separate single-column inputs.
-  //
-  // The multi-input branch this replaced wrote one output per input
-  // (outputs[fi]), so a ColumnTransformer feeding several columns into one
-  // imputer with a single output dropped every feature after the first --
-  // outputs[1] was undefined and the write was silently skipped. publishMatrix
-  // still splits per output when the node declares one output per column,
-  // which is the Spark Imputer shape.
+  // STRING inputs: a null (missing) string takes its column's fill, "" being
+  // an ordinary value; a null fill leaves it null.
+  const kinds = inputNames.map(n => namespace.get(n)?.dtype === 'STRING');
+  if (kinds.some(k => k)) {
+    if (!kinds.every(k => k)) throw new Error('omle.feature/Imputer: its inputs must all be strings or all numeric');
+    const { cell, cols } = getMatrixCells(inputNames, namespace);
+    const strFill = fillAttr?.s;
+    const out: (string | null)[] = new Array(N * cols);
+    for (let row = 0; row < N; row++) {
+      for (let c = 0; c < cols; c++) {
+        const v = cell(row, c);
+        if (v !== null) { out[row * cols + c] = String(v); continue; }
+        const f = fillTd ? (fills as ArrayLike<unknown>)[c] : strFill;
+        out[row * cols + c] = f === null || f === undefined ? null : String(f);
+      }
+    }
+    const o = (node.outputs ?? [])[0];
+    if (o) namespace.set(o.name, { dtype: 'STRING', shape: inputNames.length === 1 ? namespace.get(inputNames[0]!)!.shape : [N, cols], data: out });
+    return;
+  }
+
+  // One wide [N, F] output: the inputs' logical columns side by side.
   const { data, cols } = getMatrixInput(inputNames, namespace, N);
   const out = new Float64Array(N * cols);
   for (let row = 0; row < N; row++) {

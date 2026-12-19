@@ -128,11 +128,11 @@ function buildTensorIndex(model: OMLEModel): Map<string, TensorEntry> {
 
 function buildSchemaNames(model: OMLEModel): Set<string> {
   const names = new Set<string>();
-  for (const inp of model.inputs ?? []) names.add(inp.name);
-  const schema = model.model_schema;
-  if (schema?.features) {
-    for (const f of expandFeatures(schema.features)) {
-      if (f.name) names.add(f.name);
+  for (const inp of model.inputs ?? []) {
+    names.add(inp.name);
+    // A matrix input's features are published under their names too.
+    if ((inp.type?.shape ?? []).length > 1) {
+      for (const f of expandFeatures(inp.features ?? [])) if (f.name) names.add(f.name);
     }
   }
   return names;

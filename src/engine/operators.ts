@@ -44,7 +44,7 @@ function tensorOf(a: Attribute | undefined, resolved: ResolvedModel): TensorData
 }
 
 /** A tensor-like attribute's values, flat: a tensor, or an inline list. */
-function list(node: Node, name: string, resolved: ResolvedModel): Cell[] | null {
+function list(node: Node, name: string, resolved: ResolvedModel): (Cell | null)[] | null {
   const a = attr(node, name);
   if (!a) return null;
   const t = tensorOf(a, resolved);
@@ -133,26 +133,11 @@ const putNum = (node: Node, i: number, ns: NS, N: number, data: Float64Array, co
                 dtype: TensorData['dtype'] = 'FLOAT64', like?: TensorData) =>
   put(node, i, ns, { dtype, shape: shapeOf(N, cols, like), data });
 
-/**
- * Publish an [N, F] result: to the one output, or, when the node has one
- * output per input, split back along the input boundaries.
- */
-function putPerInput(node: Node, inputNames: string[], ns: NS, N: number, y: Float64Array, F: number,
+/** Publish an [N, F] result to the node's one output: the inputs' logical
+ * columns side by side (a single input keeps its shape). */
+function putColumns(node: Node, inputNames: string[], ns: NS, N: number, y: Float64Array, F: number,
                      dtype: TensorData['dtype'] = 'FLOAT64') {
-  const outs = node.outputs ?? [];
-  if (outs.length <= 1 || outs.length !== inputNames.length) {
-    putNum(node, 0, ns, N, y, F, dtype, inputNames.length === 1 ? ns.get(inputNames[0]!) : undefined);
-    return;
-  }
-  let off = 0;
-  inputNames.forEach((name, i) => {
-    const like = ns.get(name)!;
-    const w = tensorCols(like);
-    const part = new Float64Array(N * w);
-    for (let r = 0; r < N; r++) for (let c = 0; c < w; c++) part[r * w + c] = y[r * F + off + c]!;
-    putNum(node, i, ns, N, part, w, dtype, like);
-    off += w;
-  });
+  putNum(node, 0, ns, N, y, F, dtype, inputNames.length === 1 ? ns.get(inputNames[0]!) : undefined);
 }
 
 // ── omle.core ─────────────────────────────────────────────────────────────────
@@ -162,20 +147,19 @@ const identity: OpFn = (node, inputNames, ns) => {
 };
 
 const cast: OpFn = (node, inputNames, ns) => {
+  // Numeric only: FLOAT32 rounds to the nearest float32, FLOAT64 is exact, an
+  // integer type truncates toward zero (numpy astype, Spark CAST); NaN stays.
   const td = need(ns.get(inputNames[0]!), node, 'x');
   const to = need(attr(node, 'output_dtype')?.s, node, 'output_dtype').toUpperCase();
-  const src = td.data as ArrayLike<unknown>;
-  if (to === 'STRING') {
-    put(node, 0, ns, { dtype: 'STRING', shape: td.shape, data: Array.from(src, v => String(v)) });
-    return;
-  }
-  const toNum = (v: unknown) => typeof v === 'string' ? (v.trim() === '' ? NaN : Number(v)) : Number(v);
+  if (td.dtype === 'STRING' || td.dtype === 'BOOL')
+    throw new Error(`omle.core/Cast: a ${td.dtype} input is not cast`);
   let f: (v: number) => number;
   if (to === 'FLOAT32') f = Math.fround;
-  else if (to.startsWith('INT') || to.startsWith('UINT')) f = v => Number.isNaN(v) ? v : Math.sign(v) * Math.round(Math.abs(v));
-  else if (to === 'BOOL') f = v => (v !== 0 && !Number.isNaN(v) ? 1 : 0);
-  else f = v => v;
-  put(node, 0, ns, { dtype: numericDtype(to), shape: td.shape, data: Float64Array.from(src, v => f(toNum(v))) });
+  else if (to === 'FLOAT64') f = v => v;
+  else if (to === 'INT32' || to === 'INT64') f = Math.trunc;
+  else throw new Error(`omle.core/Cast: output_dtype '${to}' is not FLOAT32, FLOAT64, INT32 or INT64`);
+  const src = td.data as ArrayLike<number>;
+  put(node, 0, ns, { dtype: numericDtype(to), shape: td.shape, data: Float64Array.from(src, v => f(Number(v))) });
 };
 
 const split: OpFn = (node, inputNames, ns, N) => {
@@ -351,7 +335,7 @@ const discretizer: OpFn = (node, inputNames, ns, N, resolved) => {
       y[r * F + j] = v;
     }
   });
-  putPerInput(node, inputNames, ns, N, y, F, numericDtype(str(node, 'output_dtype', 'FLOAT64')));
+  putColumns(node, inputNames, ns, N, y, F, numericDtype(str(node, 'output_dtype', 'FLOAT64')));
 };
 
 const normDiscrete: OpFn = (node, inputNames, ns, N) => {
@@ -374,23 +358,33 @@ const mapValues: OpFn = (node, inputNames, ns, N, resolved) => {
   const keys = need(list(node, 'keys', resolved), node, 'keys');
   const values = need(list(node, 'values', resolved), node, 'values');
   const def = scalar(node, 'default_value'), miss = scalar(node, 'map_missing_to');
-  const index = new Map<Cell, Cell>();
-  keys.forEach((k, i) => { if (!index.has(k)) index.set(k, values[i]!); });
+  // A null key never matches: a missing input takes map_missing_to instead.
+  // A null value is a missing result.
+  const index = new Map<Cell, Cell | null>();
+  keys.forEach((k, i) => {
+    const v = values[i];
+    if (k !== null && v !== undefined && !index.has(k)) index.set(k, v);
+  });
   const c = columns(inputNames, ns);
   const F = c.length;
-  const out: Cell[] = new Array(N * F);
-  const stringValues = values.length > 0 && typeof values[0] === 'string';
+  const out: (Cell | null)[] = new Array(N * F);
+  const stringValues = values.some(v => typeof v === 'string');
   c.forEach((col, j) => {
     for (let r = 0; r < N; r++) {
       const x = cellOf(col, r);
-      let v: Cell | undefined;
-      if (isMissing(x)) v = miss;
-      else v = index.get(typeof keys[0] === 'string' ? String(x) : Number(x)) ?? def;
-      out[r * F + j] = v ?? (stringValues ? '' : NaN);
+      let v: Cell | null | undefined;
+      if (x === null || isMissing(x)) v = miss;
+      else v = index.has(x) ? index.get(x) : def;
+      // No match and no default_value, or a missing input and no
+      // map_missing_to: a missing result, null or NaN (strings gave "").
+      out[r * F + j] = v ?? (stringValues ? null : NaN);
     }
   });
   const like = ns.get(inputNames[0]!);
-  if (stringValues) put(node, 0, ns, { dtype: 'STRING', shape: shapeOf(N, F, like), data: out.map(String) });
+  if (stringValues) {
+    put(node, 0, ns, { dtype: 'STRING', shape: shapeOf(N, F, like),
+                       data: out.map(v => (v === null ? null : String(v))) });
+  }
   else putNum(node, 0, ns, N, Float64Array.from(out, Number), F,
               numericDtype(str(node, 'output_dtype', 'FLOAT64')), like);
 };
@@ -864,7 +858,7 @@ const knnImputer: OpFn = (node, inputNames, ns, N, resolved) => {
       y[s * F + f] = numer / den;
     }
   }
-  putPerInput(node, inputNames, ns, N, y, F);
+  putColumns(node, inputNames, ns, N, y, F);
 };
 
 // ── omle.ml ───────────────────────────────────────────────────────────────────
@@ -912,7 +906,9 @@ function stringMap(fn: (s: string) => string): OpFn {
   return (node, inputNames, ns) => {
     const td = need(ns.get(inputNames[0]!), node, 'x');
     if (td.dtype !== 'STRING') throw new Error(`omle.text/${node.op}: input must be a string tensor`);
-    put(node, 0, ns, { dtype: 'STRING', shape: td.shape, data: (td.data as string[]).map(s => fn(s ?? '')) });
+    // A null (missing) string stays null; "" is an ordinary value.
+    put(node, 0, ns, { dtype: 'STRING', shape: td.shape,
+                       data: (td.data as (string | null)[]).map(s => (s === null || s === undefined ? null : fn(s))) });
   };
 }
 

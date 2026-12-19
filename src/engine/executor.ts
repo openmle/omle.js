@@ -7,7 +7,7 @@
 import type { OMLEModel, Node, Tensor, VerificationCase, TensorRef, NodeOutput } from '../ir.js';
 import { scalarToNumber } from '../ir.js';
 import type { ResolvedModel } from '../resolve.js';
-import { resolve, expandNodeInputs, expandFeatures, resolveTensorValue } from '../resolve.js';
+import { resolve, expandNodeInputs, resolveTensorValue } from '../resolve.js';
 import type { TensorData } from './ops.js';
 import { tensorToData, tensorCols, sparseToData } from './ops.js';
 import { executeTree, executeTreeEnsemble } from './tree.js';
@@ -30,8 +30,9 @@ import {
   executeTokenizer, executeRegexTokenizer,
   executeNGram, executeStopWordsRemover, executeCountVectorizer,
   executeHashingVectorizer, executeTfIdfTransformer, executeWord2Vec,
+  getMatrixCells, matchCategory,
 } from './preprocess.js';
-import { upgradeModel } from '../upgrade.js';
+import { applyInputFeatures } from '../features.js';
 import { OPERATORS } from './operators.js';
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -83,6 +84,7 @@ export interface SteppedResult {
 export interface OutputVerifyResult {
   name: string;
   pass: boolean;
+  mismatch?: string;
   maxAbsErr: number;
   maxRelErr: number;
   atol: number;
@@ -104,8 +106,7 @@ export class Engine {
   private resolved: ResolvedModel;
 
   constructor(model: OMLEModel) {
-    // An older MINOR runs as its current-format equivalent (see upgrade.ts).
-    this.resolved = resolve(upgradeModel(model));
+    this.resolved = resolve(model);
   }
 
   run(inputs: InferenceInput): InferenceOutput {
@@ -119,7 +120,7 @@ export class Engine {
     }
 
     const N = inferBatchSize(namespace);
-    expandSchemaFeatures(model, namespace, N);
+    applyInputFeatures(model, namespace, N);
 
     // Use topologically sorted order computed during resolve()
     executeNodes(resolved.executionOrder, namespace, N, resolved);
@@ -173,8 +174,7 @@ export class Engine {
           continue;
         }
         const expected = tensorToData(entry.dense);
-        const { pass, maxAbsErr, maxRelErr } = compareTensors(actual, expected, atol, rtol);
-        outputResults.push({ name: outName, pass, maxAbsErr, maxRelErr, atol, rtol });
+        outputResults.push({ name: outName, ...compareTensors(actual, expected, atol, rtol), atol, rtol });
       }
 
       const casePass = outputResults.length > 0 && outputResults.every(r => r.pass);
@@ -193,7 +193,7 @@ export class Engine {
       namespace.set(name, normalizeInput(val));
     }
     const N = inferBatchSize(namespace);
-    expandSchemaFeatures(model, namespace, N);
+    applyInputFeatures(model, namespace, N);
     // The top-level array is one entry per top-level node, exactly as before;
     // a composite's interior hangs off its own step as `children`.
     const steps: StepSnapshot[] = [];
@@ -212,46 +212,31 @@ export class Engine {
   }
 }
 
-// ── Schema feature expansion ──────────────────────────────────────────────────
-
-// Expands model_schema features with a source+index (e.g. columns of a matrix input X)
-// into individual named tensors in the namespace, so nodes can address them by name.
-function expandSchemaFeatures(
-  model: OMLEModel,
-  namespace: Map<string, TensorData>,
-  N: number,
-): void {
-  const schema = model.model_schema;
-  if (!schema?.features) return;
-  for (const f of expandFeatures(schema.features)) {
-    if (!f.name || f.source === undefined) continue;
-    if (namespace.has(f.name)) continue;
-    const src = namespace.get(f.source);
-    if (!src) continue;
-    const cols = tensorCols(src);
-    const col = f.index ?? 0;  // proto omits default 0, so undefined means column 0
-    if (col < 0 || col >= cols) continue;
-    const colData = new Float64Array(N);
-    const data = src.data as Float64Array;
-    for (let row = 0; row < N; row++) colData[row] = data[row * cols + col];
-    namespace.set(f.name, { dtype: 'FLOAT64', shape: [N], data: colData });
-  }
-}
-
 // ── Tensor comparison ─────────────────────────────────────────────────────────
 
-function compareTensors(
+export function compareTensors(
   actual: TensorData,
   expected: TensorData,
   atol: number,
   rtol: number,
-): { pass: boolean; maxAbsErr: number; maxRelErr: number } {
+): { pass: boolean; maxAbsErr: number; maxRelErr: number; mismatch?: string } {
   const a = actual.data;
   const e = expected.data;
-  if (a.length !== e.length) return { pass: false, maxAbsErr: Infinity, maxRelErr: Infinity };
+  const fail = (mismatch: string) => ({ pass: false, maxAbsErr: Infinity, maxRelErr: Infinity, mismatch });
+  if (a.length !== e.length) return fail(`expected ${e.length} elements, got ${a.length}`);
   let maxAbsErr = 0, maxRelErr = 0, pass = true;
   for (let i = 0; i < a.length; i++) {
+    if (expected.dtype === 'STRING' || actual.dtype === 'STRING') {
+      if (a[i] !== e[i]) return fail(`string mismatch at index ${i}`);
+      continue;
+    }
     const ai = Number(a[i]), ei = Number(e[i]);
+    // Tolerances only apply to finite numbers. Missing values must coincide,
+    // and infinities must have the same sign.
+    if (!Number.isFinite(ai) || !Number.isFinite(ei)) {
+      if (!Object.is(ai, ei)) return fail(`index ${i}: expected ${ei}, got ${ai}`);
+      continue;
+    }
     const absErr = Math.abs(ai - ei);
     const relErr = Math.abs(ei) > 0 ? absErr / Math.abs(ei) : absErr;
     if (absErr > maxAbsErr) maxAbsErr = absErr;
@@ -608,7 +593,7 @@ function executeComposite(
 
   // Expand schema features into the local namespace so that name-keyed TakeSlots
   // nodes (e.g. from ColumnTransformer) can resolve individual column names.
-  expandSchemaFeatures(resolved.model, localNS, N);
+  applyInputFeatures(resolved.model, localNS, N);
 
   // Execute internal nodes. Passing the recorder down captures nested
   // composites too, at whatever depth.
@@ -648,7 +633,8 @@ function executeOrdinalEncoder(
   const catTd = table('categories');
   if (!catTd) return;
 
-  const categories = Array.from(catTd.data as ArrayLike<unknown>, String);
+  // A null category stays null: a null input matches it, and nothing else does.
+  const categories = Array.from(catTd.data as ArrayLike<unknown>, c => (c === null ? null : String(c)));
   // When offsets are absent (e.g. Spark StringIndexer single-feature), default to one feature spanning all categories.
   const offTd = table('category_offsets');
   const offsets: number[] = offTd ? Array.from(offTd.data as ArrayLike<unknown>, Number) : [0, categories.length];
@@ -659,11 +645,10 @@ function executeOrdinalEncoder(
   const encodedValues = encTd ? Float64Array.from(encTd.data as ArrayLike<number>, Number) : null;
   const defaultValues = defTd ? Float64Array.from(defTd.data as ArrayLike<number>, Number) : null;
 
-  // numFeatures comes from offsets when a single matrix input is provided,
-  // or from the number of named inputs when each feature is a separate column.
-  const numFeatures = inputNames.length > 1
-    ? inputNames.length
-    : (offsets.length > 1 ? offsets.length - 1 : 1);
+  // The inputs' logical columns (one per [N] input, every column of an
+  // [N, D] input), one category list each.
+  const { cell } = getMatrixCells(inputNames, namespace);
+  const numFeatures = offsets.length > 1 ? offsets.length - 1 : 1;
   // A multiclass TargetEncoder holds K values per category (encoded_values
   // [C_total, K], default_values [F, K]) and gives K columns per feature.
   const multiclass = attrs.find(a => a.name === 'target_kind')?.s === 'multiclass';
@@ -672,10 +657,6 @@ function executeOrdinalEncoder(
   const width = numFeatures * K;
   const out = new Float64Array(N * width);
 
-  // Single matrix input: all features share one TensorData with column stride numFeatures.
-  const singleTd = inputNames.length === 1 ? namespace.get(inputNames[0]) : undefined;
-  const singleData = singleTd?.data ?? null;
-  const isNumericInput = singleData instanceof Float32Array || singleData instanceof Float64Array;
 
   for (let fi = 0; fi < numFeatures; fi++) {
     const start = offsets[fi] ?? 0;
@@ -683,45 +664,47 @@ function executeOrdinalEncoder(
 
     if (encodedValues) {
       // Category value -> its index in the table.
-      const catStrMap = new Map<string, number>();
+      const catStrMap = new Map<string | null, number>();
       const catNumMap = new Map<number, number>();
       for (let ci = start; ci < end; ci++) {
-        catStrMap.set(categories[ci], ci);
+        catStrMap.set(categories[ci]!, ci);
         const n = Number(categories[ci]);
-        if (!isNaN(n)) catNumMap.set(n, ci);
+        if (categories[ci] !== null && !isNaN(n)) catNumMap.set(n, ci);
       }
       for (let row = 0; row < N; row++) {
-        const raw = singleData ? singleData[row * numFeatures + fi]
-                               : (namespace.get(inputNames[fi])?.data as unknown[])?.[row];
-        const hit = isNumericInput ? catNumMap.get(raw as number) : catStrMap.get(String(raw));
+        const raw = cell(row, fi);
+        const isNumericInput = typeof raw === 'number';
+        // A null string looks up the null category, never the text "null".
+        const hit = isNumericInput ? catNumMap.get(raw as number)
+          : catStrMap.get(raw === null || raw === undefined ? null : String(raw));
         for (let j = 0; j < K; j++) {
           out[row * width + fi * K + j] = hit === undefined
             ? (defaultValues?.[fi * K + j] ?? NaN) : encodedValues[hit * K + j]!;
         }
       }
     } else {
-      const catStrMap = new Map<string, number>();
+      const catStrMap = new Map<string | null, number>();
       const catNumMap = new Map<number, number>();
       for (let ci = start; ci < end; ci++) {
-        catStrMap.set(categories[ci], ci - start);
+        catStrMap.set(categories[ci]!, ci - start);
         const n = Number(categories[ci]);
-        if (!isNaN(n)) catNumMap.set(n, ci - start);
+        if (categories[ci] !== null && !isNaN(n)) catNumMap.set(n, ci - start);
       }
       for (let row = 0; row < N; row++) {
-        const raw = singleData ? singleData[row * numFeatures + fi]
-                               : (namespace.get(inputNames[fi])?.data as unknown[])?.[row];
+        const raw = cell(row, fi);
+        const isNumericInput = typeof raw === 'number';
         const v = isNumericInput
           ? (catNumMap.get(raw as number) ?? NaN)
-          : (catStrMap.get(String(raw)) ?? NaN);
+          : (catStrMap.get(raw === null || raw === undefined ? null : String(raw)) ?? NaN);
         out[row * width + fi] = v;
       }
     }
   }
 
-  const outputs = node.outputs ?? [];
-  if (outputs.length > 0) {
-    namespace.set(outputs[0].name, { dtype: 'FLOAT64', shape: [N, width], data: out });
-  }
+  // One output: every logical column (its K columns for a multiclass
+  // TargetEncoder), in order.
+  const output = (node.outputs ?? [])[0];
+  if (output) namespace.set(output.name, { dtype: 'FLOAT64', shape: [N, width], data: out });
 }
 
 // ── LabelEncoder ─────────────────────────────────────────────────────────────
@@ -737,36 +720,25 @@ function executeLabelEncoder(
   const offsetsAttr = attrs.find(a => a.name === 'label_offsets');
   if (!labelsAttr?.tensor || !offsetsAttr?.tensor) return;
 
-  const labels = tensorToData(labelsAttr.tensor).data as string[];
+  const labels = tensorToData(labelsAttr.tensor).data as ArrayLike<unknown>;
   const offsets = Array.from(tensorToData(offsetsAttr.tensor).data as Float64Array);
 
-  const numFeatures = inputNames.length;
-  const outputs = node.outputs ?? [];
-  const onePerOutput = outputs.length >= numFeatures;
-
-  const combined = onePerOutput ? null : new Float64Array(N * numFeatures);
-
+  // One output: the inputs' logical columns encoded side by side. A null
+  // matches only a null label.
+  const { cell, cols: numFeatures } = getMatrixCells(inputNames, namespace);
+  const out = new Float64Array(N * numFeatures);
   for (let fi = 0; fi < numFeatures; fi++) {
-    const td = namespace.get(inputNames[fi]);
     const start = offsets[fi] ?? 0;
     const end = offsets[fi + 1] ?? labels.length;
-    const labelMap = new Map<string, number>();
-    for (let ci = start; ci < end; ci++) labelMap.set(labels[ci], ci - start);
-
-    const strData = (td?.data ?? []) as string[];
-    if (onePerOutput) {
-      const col = new Float64Array(N);
-      for (let row = 0; row < N; row++) col[row] = labelMap.get(strData[row]) ?? NaN;
-      namespace.set(outputs[fi].name, { dtype: 'FLOAT64', shape: [N], data: col });
-    } else {
-      for (let row = 0; row < N; row++) {
-        combined![row * numFeatures + fi] = labelMap.get(strData[row]) ?? NaN;
-      }
+    for (let row = 0; row < N; row++) {
+      const k = matchCategory(cell(row, fi), labels, start, end);
+      out[row * numFeatures + fi] = k >= 0 ? k - start : NaN;
     }
   }
-
-  if (!onePerOutput && outputs.length > 0) {
-    namespace.set(outputs[0].name, { dtype: 'FLOAT64', shape: [N, numFeatures], data: combined! });
+  const output = (node.outputs ?? [])[0];
+  if (output) {
+    namespace.set(output.name,
+      { dtype: 'FLOAT64', shape: numFeatures === 1 ? [N] : [N, numFeatures], data: out });
   }
 }
 

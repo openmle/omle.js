@@ -10,6 +10,7 @@ import {
   executeCountVectorizer,
   executeHashingVectorizer,
   executeTfIdfTransformer,
+  executeTakeSlots,
   executeBinarizer,
   executeMinMaxScaler,
   executeNormalizer,
@@ -304,6 +305,19 @@ describe('executeTfIdfTransformer', () => {
   });
 });
 
+describe('executeTakeSlots', () => {
+  test('reports an unbound input before selecting from the wrong columns', () => {
+    const ns = new Map([['X_f64', floatTd([1, 2], [1, 2])]]);
+    const take = node([{ name: 'indices', ints: [0] }]);
+    expect(() => executeTakeSlots(take, ['X', 'X_f64'], ns, 1)).toThrow('unknown input "X"');
+  });
+
+  test('reports an unknown named column', () => {
+    const take = node([{ name: 'names', strings: ['age'] }]);
+    expect(() => executeTakeSlots(take, ['X'], new Map(), 1)).toThrow('unknown column "age"');
+  });
+});
+
 // ── executeBinarizer ──────────────────────────────────────────────────────────
 
 describe('executeBinarizer', () => {
@@ -488,10 +502,35 @@ describe('executeImputer', () => {
     expect(Array.from(out.data as Float64Array)).toEqual([25, 7.5, 28, 13.0]);
   });
 
-  test('one output per input still publishes per column', () => {
+  test('STRING inputs: a null takes its fill, "" stays', () => {
+    const n: Node = {
+      name: 'test', op: 'test', outputs: [{ name: 'y' }],
+      attributes: [
+        { name: 'fill_tensor', tensor: { type: { dtype: 'STRING', shape: [2] }, string_data: ['S', 'male'] } },
+      ] as import('../../../src/ir.js').Attribute[],
+    };
+    const ns = new Map<string, TensorData>([
+      ['a', { dtype: 'STRING', shape: [3], data: ['C', '', null] }],
+      ['b', { dtype: 'STRING', shape: [3], data: [null, 'female', ''] }],
+    ]);
+    executeImputer(n, ['a', 'b'], ns, 3, emptyResolved());
+    expect(ns.get('y')!.dtype).toBe('STRING');
+    expect(ns.get('y')!.shape).toEqual([3, 2]);
+    expect(ns.get('y')!.data).toEqual(['C', 'male', '', 'female', 'S', '']);
+  });
+
+  test('STRING input with a scalar fill_value', () => {
+    const n: Node = { name: 'test', op: 'test', outputs: [{ name: 'y' }],
+      attributes: [{ name: 'fill_value', s: 'missing' }] as import('../../../src/ir.js').Attribute[] };
+    const ns = new Map<string, TensorData>([['a', { dtype: 'STRING', shape: [2], data: ['x', null] }]]);
+    executeImputer(n, ['a'], ns, 2, emptyResolved());
+    expect(ns.get('y')!.data).toEqual(['x', 'missing']);
+  });
+
+  test('several inputs give one output, their columns side by side', () => {
     const n: Node = {
       name: 'test', op: 'test',
-      outputs: [{ name: 'o1' }, { name: 'o2' }],
+      outputs: [{ name: 'y' }],
       attributes: [
         { name: 'fill_tensor', tensor: { type: { dtype: 'FLOAT64', shape: [2] }, float64_data: [28, 14] } },
       ] as import('../../../src/ir.js').Attribute[],
@@ -501,7 +540,7 @@ describe('executeImputer', () => {
       ['fare', floatTd([NaN], [1, 1])],
     ]);
     executeImputer(n, ['age', 'fare'], ns, 1, emptyResolved());
-    expect(Array.from(ns.get('o1')!.data as Float64Array)).toEqual([28]);
-    expect(Array.from(ns.get('o2')!.data as Float64Array)).toEqual([14]);
+    expect(ns.get('y')!.shape).toEqual([1, 2]);
+    expect(Array.from(ns.get('y')!.data as Float64Array)).toEqual([28, 14]);
   });
 });
