@@ -475,7 +475,7 @@ export function executeTakeSlots(
     const out = new Float64Array(N * outCols);
     for (let ci = 0; ci < outCols; ci++) {
       const td = namespace.get(names[ci]);
-      if (!td) continue;
+      if (!td) throw new Error(`TakeSlots "${node.name}": unknown column "${names[ci]}"`);
       const src = td.data as Float64Array;
       const srcCols = tensorCols(td);
       for (let row = 0; row < N; row++) {
@@ -489,6 +489,10 @@ export function executeTakeSlots(
   // Index-based selection.
   const indices: number[] = getAttr(node, 'indices')?.ints ?? [];
   if (indices.length === 0) return;
+  // A missing input would shift later slots or silently produce NaNs.
+  for (const name of inputNames) {
+    if (!namespace.has(name)) throw new Error(`TakeSlots "${node.name}": unknown input "${name}"`);
+  }
   if (namespace.get(inputNames[0]!)?.dtype === 'STRING') {
     const { data, cols } = gatherStrings('TakeSlots', inputNames, namespace, N, indices);
     publishStrings(node, data, N, cols, namespace);

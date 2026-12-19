@@ -84,6 +84,7 @@ export interface SteppedResult {
 export interface OutputVerifyResult {
   name: string;
   pass: boolean;
+  mismatch?: string;
   maxAbsErr: number;
   maxRelErr: number;
   atol: number;
@@ -173,8 +174,7 @@ export class Engine {
           continue;
         }
         const expected = tensorToData(entry.dense);
-        const { pass, maxAbsErr, maxRelErr } = compareTensors(actual, expected, atol, rtol);
-        outputResults.push({ name: outName, pass, maxAbsErr, maxRelErr, atol, rtol });
+        outputResults.push({ name: outName, ...compareTensors(actual, expected, atol, rtol), atol, rtol });
       }
 
       const casePass = outputResults.length > 0 && outputResults.every(r => r.pass);
@@ -214,18 +214,29 @@ export class Engine {
 
 // ── Tensor comparison ─────────────────────────────────────────────────────────
 
-function compareTensors(
+export function compareTensors(
   actual: TensorData,
   expected: TensorData,
   atol: number,
   rtol: number,
-): { pass: boolean; maxAbsErr: number; maxRelErr: number } {
+): { pass: boolean; maxAbsErr: number; maxRelErr: number; mismatch?: string } {
   const a = actual.data;
   const e = expected.data;
-  if (a.length !== e.length) return { pass: false, maxAbsErr: Infinity, maxRelErr: Infinity };
+  const fail = (mismatch: string) => ({ pass: false, maxAbsErr: Infinity, maxRelErr: Infinity, mismatch });
+  if (a.length !== e.length) return fail(`expected ${e.length} elements, got ${a.length}`);
   let maxAbsErr = 0, maxRelErr = 0, pass = true;
   for (let i = 0; i < a.length; i++) {
+    if (expected.dtype === 'STRING' || actual.dtype === 'STRING') {
+      if (a[i] !== e[i]) return fail(`string mismatch at index ${i}`);
+      continue;
+    }
     const ai = Number(a[i]), ei = Number(e[i]);
+    // Tolerances only apply to finite numbers. Missing values must coincide,
+    // and infinities must have the same sign.
+    if (!Number.isFinite(ai) || !Number.isFinite(ei)) {
+      if (!Object.is(ai, ei)) return fail(`index ${i}: expected ${ei}, got ${ai}`);
+      continue;
+    }
     const absErr = Math.abs(ai - ei);
     const relErr = Math.abs(ei) > 0 ? absErr / Math.abs(ei) : absErr;
     if (absErr > maxAbsErr) maxAbsErr = absErr;

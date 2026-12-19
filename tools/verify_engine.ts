@@ -28,6 +28,7 @@ import protobuf from 'protobufjs';
 import { fromJSON } from '../src/io.js';
 import { Engine, tensorToData, scalarToNumber } from '../src/index.js';
 import type { OMLEModel, TensorEntry } from '../src/ir.js';
+import { compareTensors } from '../src/engine/executor.js';
 import type { TensorData } from '../src/engine/ops.js';
 
 // ── CLI parsing ───────────────────────────────────────────────────────────────
@@ -116,35 +117,6 @@ function loadModel(filePath: string, protoPath: string): OMLEModel {
   return fromJSON(flattenListWrappers(obj) as object);
 }
 
-// ── Comparison ────────────────────────────────────────────────────────────────
-
-function compareTensors(
-  actual: TensorData,
-  expected: TensorData,
-  atol: number,
-  rtol: number,
-): { pass: boolean; maxAbsErr: number; maxRelErr: number } {
-  const a = actual.data;
-  const e = expected.data;
-  if (a.length !== e.length) return { pass: false, maxAbsErr: Infinity, maxRelErr: Infinity };
-  if (expected.dtype === 'STRING') {
-    const pass = (a as string[]).every((v, i) => v === (e as string[])[i]);
-    return { pass, maxAbsErr: pass ? 0 : Infinity, maxRelErr: pass ? 0 : Infinity };
-  }
-  let maxAbsErr = 0, maxRelErr = 0, pass = true;
-  for (let i = 0; i < a.length; i++) {
-    const ai = Number(a[i]), ei = Number(e[i]);
-    // A missing value matches only a missing value.
-    if (isNaN(ai) || isNaN(ei)) { if (isNaN(ai) !== isNaN(ei)) pass = false; continue; }
-    const absErr = Math.abs(ai - ei);
-    const relErr = Math.abs(ei) > 0 ? absErr / Math.abs(ei) : absErr;
-    if (absErr > maxAbsErr) maxAbsErr = absErr;
-    if (relErr > maxRelErr) maxRelErr = relErr;
-    if (absErr > atol + rtol * Math.abs(ei)) pass = false;
-  }
-  return { pass, maxAbsErr, maxRelErr };
-}
-
 // ── Runner ────────────────────────────────────────────────────────────────────
 
 interface CaseResult {
@@ -202,10 +174,12 @@ function runModel(
         const outName = entry.dense.name ?? model.outputs?.[i]?.name ?? ref.id;
         const actual = output[outName];
         if (!actual) { casePassed = false; failures.push(`no output "${outName}"`); continue; }
-        const { pass, maxAbsErr, maxRelErr } = compareTensors(actual, tensorToData(entry.dense), atol, rtol);
+        const { pass, maxAbsErr, maxRelErr, mismatch } = compareTensors(actual, tensorToData(entry.dense), atol, rtol);
         if (!pass) {
           casePassed = false;
-          failures.push(`"${outName}": maxAbsErr=${maxAbsErr.toExponential(3)}, maxRelErr=${maxRelErr.toExponential(3)} (atol=${atol}, rtol=${rtol})`);
+          const detail = mismatch ??
+            `maxAbsErr=${maxAbsErr.toExponential(3)}, maxRelErr=${maxRelErr.toExponential(3)} (atol=${atol}, rtol=${rtol})`;
+          failures.push(`"${outName}": ${detail}`);
         }
       }
 

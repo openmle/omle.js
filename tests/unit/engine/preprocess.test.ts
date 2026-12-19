@@ -10,6 +10,7 @@ import {
   executeCountVectorizer,
   executeHashingVectorizer,
   executeTfIdfTransformer,
+  executeTakeSlots,
   executeBinarizer,
   executeMinMaxScaler,
   executeNormalizer,
@@ -301,6 +302,19 @@ describe('executeTfIdfTransformer', () => {
     const out = getFloatOut(ns);
     expect(out[0]).toBeCloseTo(1.0);
     expect(out[1]).toBeCloseTo(6.0);
+  });
+});
+
+describe('executeTakeSlots', () => {
+  test('reports an unbound input before selecting from the wrong columns', () => {
+    const ns = new Map([['X_f64', floatTd([1, 2], [1, 2])]]);
+    const take = node([{ name: 'indices', ints: [0] }]);
+    expect(() => executeTakeSlots(take, ['X', 'X_f64'], ns, 1)).toThrow('unknown input "X"');
+  });
+
+  test('reports an unknown named column', () => {
+    const take = node([{ name: 'names', strings: ['age'] }]);
+    expect(() => executeTakeSlots(take, ['X'], new Map(), 1)).toThrow('unknown column "age"');
   });
 });
 
