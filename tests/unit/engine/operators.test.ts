@@ -468,3 +468,65 @@ describe('NGram and Normalizer', () => {
       .toEqual([0.3, 0.4]);
   });
 });
+
+describe('omle.core SAMMEVote classes', () => {
+  // SAMMEVote names its outputs by role, so this builds the node itself.
+  function samme(inputs: Record<string, In>, attributes: Attribute[]) {
+    const model = {
+      inputs: Object.keys(inputs).map(name => ({ name })),
+      outputs: [{ name: 'p' }, { name: 'y' }],
+      nodes: [{ name: 'n', domain: 'omle.core', op: 'SAMMEVote', attributes,
+                inputs: Object.keys(inputs).map(name => ({ name: { value: name } })),
+                outputs: [{ name: 'p', role: 'PROBABILITY' }, { name: 'y', role: 'PREDICTION' }] }],
+    } as unknown as OMLEModel;
+    const feed = Object.fromEntries(Object.entries(inputs).map(([k, v]) =>
+      [k, { ...v, data: new Float64Array(v.data as number[]) }]));
+    return new Engine(model).run(feed as never);
+  }
+
+  test('votes count at a label\'s position in classes, and the prediction is the label', () => {
+    // n_classes = 3 is ignored: classes gives K = 2.
+    const o = samme({ v0: f64([1], [7]), v1: f64([1], [3]) },
+      [{ name: 'weights', float64s: [3, 1] }, { name: 'classes', ...tensor([2], [3, 7]) },
+       { name: 'n_classes', i: 3 } as unknown as Attribute]);
+    // decision: label 7 gets 3/4 - 1/4 = 0.5, label 3 gets -0.5.
+    const p7 = 1 / (1 + Math.exp(-1));
+    const p = vals(o, 'p') as number[];
+    expect(p.length).toBe(2);
+    expect(p[0]).toBeCloseTo(1 - p7, 12);
+    expect(p[1]).toBeCloseTo(p7, 12);
+    expect(vals(o, 'y')).toEqual([7]);
+  });
+
+  test('outputs are placed by role, and without one in the registry\'s order', () => {
+    const ins = { v0: f64([1], [1]), v1: f64([1], [1]) };
+    const attributes = [{ name: 'weights', float64s: [1, 1] }, { name: 'classes', ...tensor([2], [0, 1]) }];
+    const model = (outputs: object[]) => ({
+      inputs: [{ name: 'v0' }, { name: 'v1' }],
+      outputs: [{ name: 'a' }, { name: 'b' }],
+      nodes: [{ name: 'n', domain: 'omle.core', op: 'SAMMEVote', attributes,
+                inputs: [{ name: { value: 'v0' } }, { name: { value: 'v1' } }], outputs }],
+    }) as unknown as OMLEModel;
+    const feed = Object.fromEntries(Object.entries(ins).map(([k, v]) =>
+      [k, { ...v, data: new Float64Array(v.data as number[]) }]));
+    // Probability first, as converters before 0.6.1 wrote it: roles decide.
+    const old = new Engine(model([{ name: 'a', role: 'PROBABILITY' }, { name: 'b', role: 'PREDICTION' }]))
+      .run(feed as never);
+    expect(old.a!.shape).toEqual([1, 2]);
+    expect(Array.from(old.b!.data as ArrayLike<number>)).toEqual([1]);
+    // No roles: prediction, then probability.
+    const bare = new Engine(model([{ name: 'a' }, { name: 'b' }])).run(feed as never);
+    expect(Array.from(bare.a!.data as ArrayLike<number>)).toEqual([1]);
+    expect(bare.b!.shape).toEqual([1, 2]);
+  });
+
+  test('classes [0, 1, 2] gives what n_classes = 3 gives', () => {
+    const ins = { v0: f64([3], [0, 2, 1]), v1: f64([3], [2, 2, 1]) };
+    const w = { name: 'weights', float64s: [2, 1] };
+    const a = samme(ins, [w, { name: 'n_classes', i: 3 } as unknown as Attribute]);
+    const b = samme(ins, [w, { name: 'classes', ...tensor([3], [0, 1, 2]) }]);
+    expect(vals(b, 'p')).toEqual(vals(a, 'p'));
+    expect(vals(b, 'y')).toEqual(vals(a, 'y'));
+    expect(vals(b, 'y')).toEqual([0, 2, 1]);
+  });
+});

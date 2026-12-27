@@ -448,7 +448,7 @@ function executeNode(
     executeStandardScaler(node, inputNames, namespace, N);
     return;
   } else if (node.op === 'SAMMEVote') {
-    executeSAMMEVote(node, inputNames, namespace, N);
+    executeSAMMEVote(node, inputNames, namespace, N, resolved);
     return;
   } else if (node.op === 'WeightedMedian') {
     executeWeightedMedian(node, inputNames, namespace, N);
@@ -796,25 +796,53 @@ function executeSAMMEVote(
   inputNames: string[],
   namespace: Map<string, TensorData>,
   N: number,
+  resolved: ResolvedModel,
 ): void {
   const attrs = node.attributes ?? [];
   const weightsAttr = attrs.find(a => a.name === 'weights');
   const nClassesAttr = attrs.find(a => a.name === 'n_classes');
+  const classesAttr = attrs.find(a => a.name === 'classes');
+
+  // classes, as the registry defines SAMMEVote: the ordered class labels the
+  // inputs predict, shape [K]. A vote for a label counts at its position, and
+  // the prediction is the label itself. n_classes is the older form (labels
+  // 0 .. K-1), read only when classes is absent.
+  let classes: number[] | null = null;
+  if (classesAttr) {
+    let td: TensorData | null = null;
+    if (classesAttr.tensor) td = tensorToData(classesAttr.tensor);
+    else if (classesAttr.tensor_ref) {
+      const entry = resolved.tensorIndex.get(classesAttr.tensor_ref.id);
+      if (entry?.dense) td = tensorToData(entry.dense);
+    }
+    if (td) {
+      if (td.dtype === 'STRING') throw new Error('omle.core/SAMMEVote: string classes are not supported');
+      classes = Array.from(td.data as ArrayLike<unknown>, Number);
+    }
+  }
+  const K = classes ? classes.length : Number(nClassesAttr?.i ?? 2);
+  if (K < 2) throw new Error('omle.core/SAMMEVote: needs at least two classes');
+  const position = new Map<number, number>();
+  if (classes) classes.forEach((c, k) => { if (!position.has(c)) position.set(c, k); });
+  const positionOf = (label: number): number => {
+    if (classes) return position.get(label) ?? -1;
+    return Number.isInteger(label) && label >= 0 && label < K ? label : -1;
+  };
 
   const weights: number[] = weightsAttr?.float64s ?? [];
-  const K = nClassesAttr?.i ?? 2;
 
   // SAMME discrete: each estimator contributes +alpha to predicted class, -alpha/(K-1) to others.
   // Then scores /= total_weight, prob = exp(score / (K-1)), normalize rows.
+  // A label outside classes votes against every class.
   const totalWeight = weights.reduce((s, w) => s + w, 0) || 1;
   const scores = new Float64Array(N * K);
   for (let t = 0; t < inputNames.length; t++) {
     const alpha = weights[t] ?? 1;
     const td = namespace.get(inputNames[t]);
     if (!td) continue;
-    const preds = td.data as Float64Array;
+    const preds = td.data as ArrayLike<number>;
     for (let row = 0; row < N; row++) {
-      const cls = Math.round(preds[row]);
+      const cls = positionOf(Number(preds[row]));
       for (let k = 0; k < K; k++) {
         scores[row * K + k] += k === cls ? alpha : -alpha / (K - 1);
       }
@@ -833,26 +861,30 @@ function executeSAMMEVote(
     }
     for (let k = 0; k < K; k++) prob[row * K + k] /= sum;
   }
-  const nClasses = K;
 
-  // Argmax for prediction
+  // Argmax for prediction; a tie goes to the smallest position.
   const pred = new Float64Array(N);
   for (let row = 0; row < N; row++) {
     let maxVal = -Infinity, maxIdx = 0;
-    for (let k = 0; k < nClasses; k++) {
-      if (prob[row * nClasses + k] > maxVal) { maxVal = prob[row * nClasses + k]; maxIdx = k; }
+    for (let k = 0; k < K; k++) {
+      if (prob[row * K + k] > maxVal) { maxVal = prob[row * K + k]; maxIdx = k; }
     }
-    pred[row] = maxIdx;
+    pred[row] = classes ? classes[maxIdx] : maxIdx;
   }
 
+  // Each output by its role; one without a role by its position in the
+  // registry's order, prediction then probability. Converters before 0.6.1
+  // wrote the probability first, so position alone would swap the two.
   const outputs = node.outputs ?? [];
-  for (const out of outputs) {
-    if (out.role === 'PROBABILITY') {
-      namespace.set(out.name, { dtype: 'FLOAT64', shape: [N, nClasses], data: prob });
-    } else if (out.role === 'PREDICTION') {
+  outputs.forEach((out, i) => {
+    const role = out.role && out.role !== 'OUTPUT_ROLE_UNSPECIFIED'
+      ? out.role : (i === 0 ? 'PREDICTION' : i === 1 ? 'PROBABILITY' : undefined);
+    if (role === 'PROBABILITY') {
+      namespace.set(out.name, { dtype: 'FLOAT64', shape: [N, K], data: prob });
+    } else if (role === 'PREDICTION') {
       namespace.set(out.name, { dtype: 'FLOAT64', shape: [N], data: pred });
     }
-  }
+  });
 }
 
 // ── WeightedMedian ────────────────────────────────────────────────────────────
