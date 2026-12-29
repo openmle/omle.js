@@ -1234,7 +1234,7 @@ function executeKNN(
   // "k_neighbors" is the spec's name, "knn" the older one.
   const isRadius    = attr('neighbor_mode')?.s === 'radius';
   const metric      = attr('metric')?.s ?? 'euclidean';
-  const radius      = attr('radius')?.f64 ?? 1.0;
+  const radius      = attr('radius')?.f64 ?? attr('radius')?.f32 ?? 1.0;
   const k           = Number(attr('n_neighbors')?.i ?? 5);
   const nClasses    = Number(attr('n_classes')?.i ?? 2);
   const outlierTd   = attrTd('outlier_label');
@@ -1246,7 +1246,7 @@ function executeKNN(
     throw new Error('KNN: weights must be uniform or distance');
 
   // Minkowski p: metric_param_names / metric_param_values, or the older "p".
-  let p = attr('p')?.f64 ?? 2;
+  let p = attr('p')?.f64 ?? attr('p')?.f32 ?? 2;
   const paramNames = attr('metric_param_names')?.strings ?? [];
   const paramVals = attrTd('metric_param_values');
   paramNames.forEach((name, i) => {
