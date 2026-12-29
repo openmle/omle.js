@@ -86,6 +86,18 @@ describe('runWithSteps — composite interior', () => {
     };
   }
 
+  test('limits previews per run across composite scopes without truncating inference', () => {
+    const engine = new Engine(compositeModel());
+    const inputs = { x: Array.from({ length: 93 }, (_, i) => i) };
+    const { steps, output } = engine.runWithSteps(inputs, { maxTensorElements: 80 });
+    expect(steps[0].inputs.x.data).toHaveLength(80);
+    expect(steps[0].outputs.c_out.data).toHaveLength(80);
+    expect(Object.values(steps[0].children![0].inputs)[0].data).toHaveLength(80);
+    expect(output.c_out.data).toHaveLength(93);
+    expect(engine.runWithSteps(inputs).steps[0].inputs.x.data).toHaveLength(50);
+    expect(() => engine.runWithSteps(inputs, { maxTensorElements: -1 })).toThrow(RangeError);
+  });
+
   test('the top-level array still has one entry per top-level node', () => {
     // Interior steps hang off the composite rather than being spliced into the
     // top level, so a caller that only replays the outer graph is unaffected.

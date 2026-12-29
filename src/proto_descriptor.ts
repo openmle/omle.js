@@ -7,7 +7,7 @@
 import type { INamespace } from 'protobufjs/light.js';
 
 /** The OMLE format version this schema defines, from omle.proto's header. */
-export const FORMAT_VERSION = "0.6.0";
+export const FORMAT_VERSION = "0.6.2";
 
 export const protoDescriptor = {
   "nested": {
@@ -1338,7 +1338,9 @@ export const protoDescriptor = {
             "EXP": 7,
             "CLOGLOG": 8,
             "CAUCHIT": 9,
-            "LOGLOG": 10
+            "LOGLOG": 10,
+            "SIGMOID_NORMALIZED": 11,
+            "MODIFIED_HUBER": 12
           }
         },
         "Tree": {

@@ -3,10 +3,11 @@
 // Produces a ValidationResult with errors and warnings.
 // Does not throw — callers can decide how to handle issues.
 
-import type { OMLEModel, Node, TensorRef, TensorValue, DefineFunction } from './ir.js';
+import type { OMLEModel, Node, TensorRef, TensorValue, DefineFunction, Apply } from './ir.js';
 import { expandNodeInputs, expandFeatures } from './resolve.js';
 import { featureValueNames } from './features.js';
 import { FORMAT_VERSION } from './proto_descriptor.js';
+import { OPERATOR_NAMESPACES, FUNCTION_NAMESPACES } from './registry_names.js';
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -35,6 +36,8 @@ export function validate(model: OMLEModel): ValidationResult {
   checkNodes(model, issues);
   checkFunctions(model, issues);
   checkOutputResolution(model, issues);
+  checkOperatorImports(model, issues);
+  checkFunctionImports(model, issues);
 
   const errors = issues.filter(i => i.severity === 'error');
   const warnings = issues.filter(i => i.severity === 'warning');
@@ -396,5 +399,93 @@ function checkOutputResolution(model: OMLEModel, issues: ValidationIssue[]) {
       err(issues, `outputs[${i}].name`,
         `Output "${out.name}" does not resolve to any InputSpec or NodeOutput`);
     }
+  }
+}
+
+// ── Imports (rule 2.2), as omle/validation.py ────────────────────────────────
+
+/** [path, node] for every node, those inside composites included. */
+function* walkNodes(nodes: Node[] | undefined, path = 'nodes'): Generator<[string, Node]> {
+  for (const [i, node] of (nodes ?? []).entries()) {
+    const p = `${path}[${i}]`;
+    yield [p, node];
+    if (node.composite) yield* walkNodes(node.composite.nodes, `${p}.composite.nodes`);
+  }
+}
+
+/**
+ * A node in a standard namespace, in a composite too, needs that namespace in
+ * operator_imports, and its op must be one the namespace defines.
+ */
+function checkOperatorImports(model: OMLEModel, issues: ValidationIssue[]) {
+  const declared = new Set((model.operator_imports ?? []).map(imp => imp.namespace));
+  for (const [path, node] of walkNodes(model.nodes)) {
+    const ns = node.domain;
+    if (ns && Object.hasOwn(OPERATOR_NAMESPACES, ns) && !declared.has(ns)) {
+      err(issues, `${path}.domain`,
+        `Node "${node.name}" uses namespace "${ns}" which is not declared in operator_imports`);
+    }
+  }
+  for (const [path, node] of walkNodes(model.nodes)) {
+    const ns = node.domain;
+    if (ns && node.op && Object.hasOwn(OPERATOR_NAMESPACES, ns)
+        && !OPERATOR_NAMESPACES[ns]!.includes(node.op)) {
+      err(issues, `${path}.op`, `Unknown operator "${node.op}" in namespace "${ns}"`);
+    }
+    // Cast: one output per input, in order (omle.core 0.4).
+    if (ns === 'omle.core' && node.op === 'Cast') {
+      const nIn = expandNodeInputs(node.inputs ?? []).length;
+      const nOut = (node.outputs ?? []).length;
+      if (nIn !== nOut) {
+        err(issues, `${path}("${node.name}")`,
+          `Cast: one output per input; the node has ${nIn} input${nIn === 1 ? '' : 's'} and ${nOut} output${nOut === 1 ? '' : 's'}`);
+      }
+    }
+  }
+}
+
+/**
+ * Every function an expression calls must come from an imported namespace,
+ * unless the model defines it. A qualified name (`omle.functions.add` or
+ * `omle.functions/add`) in a standard namespace needs that namespace imported
+ * and must name one of its functions; an unqualified name must resolve in an
+ * imported namespace. A vendor namespace's functions are not checked.
+ */
+function checkFunctionImports(model: OMLEModel, issues: ValidationIssue[]) {
+  const imported = (model.function_imports ?? []).map(imp => imp.namespace);
+  const local = new Set((model.functions ?? []).map(fn => fn.name));
+  const defines = (ns: string, name: string) =>
+    Object.hasOwn(FUNCTION_NAMESPACES, ns) && FUNCTION_NAMESPACES[ns]!.includes(name);
+
+  function check(apply: Apply, path: string) {
+    const name = apply.function;
+    // Split at the last '.' if there is one, else the last '/', as omle does.
+    const cut = name.includes('.') ? name.lastIndexOf('.') : name.lastIndexOf('/');
+    const ns = cut >= 0 ? name.slice(0, cut) : null;
+    if (local.has(name)) {
+      // the model's own function
+    } else if (ns !== null && Object.hasOwn(FUNCTION_NAMESPACES, ns)) {
+      if (!imported.includes(ns)) {
+        err(issues, path,
+          `Function "${name}" is in namespace "${ns}", which is not declared in function_imports`);
+      } else if (!defines(ns, name.slice(cut + 1))) {
+        err(issues, path, `Function "${name}" is not defined in "${ns}"`);
+      }
+    } else if (ns === null && !imported.some(n => defines(n, name))) {
+      err(issues, path,
+        `Function "${name}" does not resolve in imported function namespaces [${imported.join(', ')}]`);
+    }
+    for (const [k, arg] of (apply.arguments ?? []).entries()) {
+      if (arg.apply) check(arg.apply, `${path}.args[${k}]`);
+    }
+  }
+
+  for (const [path, node] of walkNodes(model.nodes)) {
+    for (const attr of node.attributes ?? []) {
+      if (attr.expr?.apply) check(attr.expr.apply, `${path}("${node.name}").attrs["${attr.name}"]`);
+    }
+  }
+  for (const [i, fn] of (model.functions ?? []).entries()) {
+    if (fn.body?.apply) check(fn.body.apply, `functions[${i}]("${fn.name}").body`);
   }
 }

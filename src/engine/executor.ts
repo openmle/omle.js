@@ -48,7 +48,7 @@ export interface InferenceOutput {
 export interface SerializedTensor {
   dtype: string;
   shape: number[];
-  /** Capped at 50 elements for display; null if value was not produced */
+  /** Capped at maxTensorElements (default 50) for display; null if value was not produced */
   data: (number | string | boolean)[] | null;
 }
 
@@ -103,6 +103,7 @@ export interface VerifyResult {
 }
 
 export class Engine {
+  static readonly defaultTraceLimit = 50;
   private resolved: ResolvedModel;
 
   constructor(model: OMLEModel) {
@@ -184,7 +185,9 @@ export class Engine {
     return { pass: caseResults.every(r => r.pass), cases: caseResults };
   }
 
-  runWithSteps(inputs: InferenceInput): SteppedResult {
+  runWithSteps(inputs: InferenceInput, options: { maxTensorElements?: number } = {}): SteppedResult {
+    const limit = options.maxTensorElements ?? Engine.defaultTraceLimit;
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('maxTensorElements must be a positive integer');
     const { resolved } = this;
     const model = resolved.model;
 
@@ -197,7 +200,7 @@ export class Engine {
     // The top-level array is one entry per top-level node, exactly as before;
     // a composite's interior hangs off its own step as `children`.
     const steps: StepSnapshot[] = [];
-    executeNodes(resolved.executionOrder, namespace, N, resolved, steps);
+    executeNodes(resolved.executionOrder, namespace, N, resolved, { steps, limit });
 
     const output: InferenceOutput = {};
     for (const outSpec of model.outputs ?? []) {
@@ -317,10 +320,10 @@ function executeNodes(
   namespace: Map<string, TensorData>,
   N: number,
   resolved: ResolvedModel,
-  record?: StepSnapshot[],
+  record?: { steps: StepSnapshot[]; limit: number },
 ) {
   for (const node of nodes) {
-    if (record) record.push(snapshotNode(node, namespace, N, resolved));
+    if (record) record.steps.push(snapshotNode(node, namespace, N, resolved, record.limit));
     else executeNode(node, namespace, N, resolved);
   }
 }
@@ -338,18 +341,19 @@ function snapshotNode(
   namespace: Map<string, TensorData>,
   N: number,
   resolved: ResolvedModel,
+  limit: number,
 ): StepSnapshot {
   const inputNames = [...new Set(expandNodeInputs(node.inputs ?? []))];
   const inputsBefore: Record<string, SerializedTensor> = {};
   for (const name of inputNames) {
-    inputsBefore[name] = serializeTensor(namespace.get(name));
+    inputsBefore[name] = serializeTensor(namespace.get(name), limit);
   }
 
   const warnings: string[] = [];
   const children: StepSnapshot[] | undefined = node.composite ? [] : undefined;
   const t0 = performance.now();
   try {
-    if (children) executeComposite(node, namespace, N, resolved, children);
+    if (children) executeComposite(node, namespace, N, resolved, { steps: children, limit });
     else executeNode(node, namespace, N, resolved);
   } catch (e) {
     warnings.push(String(e));
@@ -359,7 +363,7 @@ function snapshotNode(
   const outputsAfter: Record<string, SerializedTensor> = {};
   for (const out of node.outputs ?? []) {
     const td = namespace.get(out.name);
-    outputsAfter[out.name] = serializeTensor(td);
+    outputsAfter[out.name] = serializeTensor(td, limit);
     if (!td && warnings.length === 0) warnings.push(`Output "${out.name}" was not produced`);
   }
 
@@ -375,6 +379,44 @@ function snapshotNode(
   };
 }
 
+/**
+ * The precision a node's floating-point constants set (format 0.6.2): 64 when
+ * any is FLOAT64, 32 when all are FLOAT32, 0 when it has none. Constants are
+ * its floating-point attributes, inline tensors and tensor entries, and the
+ * tensors of its structured body. Trees set their own (their thresholds round
+ * the comparison) and an expression's literals their calls', so neither
+ * counts here.
+ */
+function constantWidth(node: Node, resolved: ResolvedModel): 0 | 32 | 64 {
+  if (node.tree || node.tree_ensemble || node.op === 'Derive') return 0;
+  let w: 0 | 32 | 64 = 0;
+  const see = (dtype: string | undefined) => {
+    if (dtype === 'FLOAT64') w = 64;
+    else if (dtype === 'FLOAT32' && w === 0) w = 32;
+  };
+  for (const a of node.attributes ?? []) {
+    if (a.f32 !== undefined || a.float32s !== undefined) see('FLOAT32');
+    if (a.f64 !== undefined || a.float64s !== undefined) see('FLOAT64');
+    if (a.tensor) see(a.tensor.type?.dtype);
+    if (a.tensor_ref) see(resolved.tensorIndex.get(a.tensor_ref.id)?.dense?.type?.dtype);
+  }
+  const walk = (v: unknown, depth: number) => {
+    if (!v || typeof v !== 'object' || depth > 6) return;
+    if (Array.isArray(v)) { for (const x of v) walk(x, depth + 1); return; }
+    const o = v as Record<string, unknown>;
+    if (o['tensor_ref'] && typeof o['tensor_ref'] === 'object') {
+      const id = (o['tensor_ref'] as { id?: string }).id;
+      if (id) see(resolved.tensorIndex.get(id)?.dense?.type?.dtype);
+    }
+    if ('float32_data' in o || 'float64_data' in o || 'raw_data' in o)
+      see((o['type'] as { dtype?: string } | undefined)?.dtype);
+    for (const [k, x] of Object.entries(o)) if (k !== 'tensor_ref') walk(x, depth + 1);
+  };
+  walk(node.linear ?? node.naive_bayes ?? node.neural_network ?? node.svm ??
+       node.clustering ?? node.anomaly_detection, 0);
+  return w;
+}
+
 function executeNode(
   node: Node,
   namespace: Map<string, TensorData>,
@@ -385,6 +427,41 @@ function executeNode(
     executeComposite(node, namespace, N, resolved);
     return;
   }
+  const width = constantWidth(node, resolved);
+  if (width === 0) { executeNodeAt(node, namespace, N, resolved); return; }
+  // Each constant sets the precision of the arithmetic it takes part in.
+  // This engine computes in float64: a FLOAT32 node reads its float inputs
+  // rounded to float32 and rounds its numeric results, a FLOAT64 node's
+  // results are float64. The node reads a scope of its own, so the values
+  // other nodes read are not changed.
+  const scope = new Map(namespace);
+  if (width === 32) {
+    for (const name of expandNodeInputs(node.inputs ?? [])) {
+      const td = namespace.get(name);
+      if (td && (td.dtype === 'FLOAT64' || td.dtype === 'FLOAT32'))
+        scope.set(name, { ...td, dtype: 'FLOAT32', data: Float64Array.from(td.data as ArrayLike<number>, Math.fround) });
+    }
+  }
+  executeNodeAt(node, scope, N, resolved);
+  for (const out of node.outputs ?? []) {
+    const td = scope.get(out.name);
+    if (!td) continue;
+    if (td.dtype === 'FLOAT64' || td.dtype === 'FLOAT32') {
+      namespace.set(out.name, width === 32
+        ? { ...td, dtype: 'FLOAT32', data: Float64Array.from(td.data as ArrayLike<number>, Math.fround) }
+        : { ...td, dtype: 'FLOAT64' });
+    } else {
+      namespace.set(out.name, td);
+    }
+  }
+}
+
+function executeNodeAt(
+  node: Node,
+  namespace: Map<string, TensorData>,
+  N: number,
+  resolved: ResolvedModel,
+) {
 
   // Build flat slot space from node inputs
   const inputNames = expandNodeInputs(node.inputs ?? []);
@@ -404,6 +481,24 @@ function executeNode(
     const coeffShape = coeffTensor?.type?.shape ?? [];
     outputWidth = coeffShape.length === 2 ? (coeffShape[0] ?? 1) : 1;
     outputData = executeLinear(node.linear, flatInputs, numSlots, N, resolved);
+    // A classifier without probabilities (RidgeClassifier, a Perceptron)
+    // gives its raw decision values as a SCORE output: its label is d > 0
+    // for two classes, else the largest (a tie to the smaller class), as
+    // in omle-runtime and scikit-learn.
+    const outs = node.outputs ?? [];
+    const task = node.linear.task_type;
+    if ((task === 'BINARY' || task === 'MULTICLASS') && outs.some(o => o.role === 'SCORE')
+        && !outs.some(o => o.role === 'PROBABILITY')) {
+      const K = outputWidth;
+      const labels = new Float64Array(N);
+      for (let row = 0; row < N; row++) {
+        if (K === 1) { labels[row] = outputData[row] > 0 ? 1 : 0; continue; }
+        let best = 0;
+        for (let k = 1; k < K; k++) if (outputData[row * K + k] > outputData[row * K + best]) best = k;
+        labels[row] = best;
+      }
+      (outputData as Float64Array & { labels?: Float64Array }).labels = labels;
+    }
   } else if (node.neural_network) {
     const layers = node.neural_network.layers ?? [];
     const lastLayer = layers.length > 0 ? layers[layers.length - 1] : undefined;
@@ -570,7 +665,7 @@ function executeComposite(
   parentNamespace: Map<string, TensorData>,
   N: number,
   resolved: ResolvedModel,
-  record?: StepSnapshot[],
+  record?: { steps: StepSnapshot[]; limit: number },
 ) {
   const composite = node.composite!;
   const localNS = new Map<string, TensorData>();
@@ -1427,12 +1522,12 @@ function publishClusteringOutputs(
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function serializeTensor(td: TensorData | undefined, max = 50): SerializedTensor {
+function serializeTensor(td: TensorData | undefined, max: number): SerializedTensor {
   if (!td) return { dtype: 'FLOAT64', shape: [], data: null };
   const raw = td.data;
   let data: (number | string | boolean)[];
   if (raw instanceof Float64Array) {
-    data = Array.from(raw).slice(0, max) as number[];
+    data = Array.from(raw.subarray(0, max));
   } else {
     data = (raw as (string | boolean)[]).slice(0, max);
   }

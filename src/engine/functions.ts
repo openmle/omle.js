@@ -180,14 +180,50 @@ function ref(name: string, row: number, ns: NS): Value {
   return Number(v);
 }
 
+// The calls whose operands are numbers. A FLOAT32 literal in one of them
+// sets its precision (format 0.6.2): the other operands and the result are
+// rounded to float32. This engine computes in float64, which a FLOAT64
+// literal needs nothing more for.
+const NUMERIC_CALLS = new Set([
+  'add', 'sub', 'mul', 'div', 'floordiv', 'mod', 'neg', 'abs', 'sum', 'avg', 'product', 'pow',
+  'sqrt', 'exp', 'log', 'log2', 'log10', 'ln1p', 'sin', 'cos', 'tan', 'asin', 'acos', 'atan',
+  'sinh', 'cosh', 'tanh', 'expm1', 'hypot', 'round', 'rint', 'floor', 'ceil', 'sign', 'threshold',
+  'min', 'max', 'clip', 'equal', 'not_equal', 'less_than', 'less_or_equal', 'greater_than',
+  'greater_or_equal', 'erf', 'stdNormalPDF', 'stdNormalCDF', 'stdNormalIDF', 'normalPDF',
+  'normalCDF', 'normalIDF',
+]);
+
+/** 32 when a numeric call has FLOAT32 literals and no FLOAT64 one, 64 when it
+ * has a FLOAT64 literal, else 0. */
+export function literalWidth(fn: string, args: Expression[]): 0 | 32 | 64 {
+  if (!NUMERIC_CALLS.has(baseName(fn))) return 0;
+  let w: 0 | 32 | 64 = 0;
+  for (const a of args) {
+    if (a.literal?.double_value !== undefined) w = 64;
+    else if (a.literal?.float_value !== undefined && w === 0) w = 32;
+  }
+  return w;
+}
+
 export function evalExpr(expr: Expression, row: number, ns: NS): Value {
+  if (expr.apply && literalWidth(expr.apply.function ?? '', expr.apply.arguments ?? []) === 32) {
+    const v = evalCall(expr, row, ns, true);
+    return typeof v === 'number' ? Math.fround(v) : v;
+  }
+  return evalCall(expr, row, ns, false);
+}
+
+function evalCall(expr: Expression, row: number, ns: NS, narrow: boolean): Value {
   const lit = literal(expr);
   if (lit !== undefined) return lit;
   if (expr.ref) return ref(expr.ref.value ?? '', row, ns);
   if (!expr.apply) throw new Error('expression: empty');
   const fn = baseName(expr.apply.function ?? '');
   const args = expr.apply.arguments ?? [];
-  const arg = (i: number) => evalExpr(args[i]!, row, ns);
+  const arg = (i: number) => {
+    const v = evalExpr(args[i]!, row, ns);
+    return narrow && !args[i]!.literal && typeof v === 'number' ? Math.fround(v) : v;
+  };
   const all = () => args.map((_, i) => arg(i));
 
   switch (fn) {

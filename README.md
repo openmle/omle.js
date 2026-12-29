@@ -102,8 +102,12 @@ const engine = new Engine(model);
 engine.run(inputs: InferenceInput): InferenceOutput
 
 // Step-by-step — returns per-node snapshots for debugging / visualization
-engine.runWithSteps(inputs: InferenceInput): SteppedResult
+engine.runWithSteps(inputs: InferenceInput, options?: { maxTensorElements?: number }): SteppedResult
 ```
+
+Each step records up to 50 values per input and output tensor by default. Pass a positive integer
+such as `{ maxTensorElements: 256 }` to adjust this limit for one run, including nested composites.
+The limit applies only to snapshots. Final outputs retain every value.
 
 **`InferenceInput`** accepts any mix of:
 | Value | Interpreted as |

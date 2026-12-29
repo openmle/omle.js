@@ -149,17 +149,23 @@ const identity: OpFn = (node, inputNames, ns) => {
 const cast: OpFn = (node, inputNames, ns) => {
   // Numeric only: FLOAT32 rounds to the nearest float32, FLOAT64 is exact, an
   // integer type truncates toward zero (numpy astype, Spark CAST); NaN stays.
-  const td = need(ns.get(inputNames[0]!), node, 'x');
+  // One output per input, in order (omle.core 0.4): output k is input k cast.
+  const n = node.outputs?.length ?? 0;
+  if (n !== inputNames.length)
+    throw new Error(`omle.core/Cast: one output per input; the node has ${inputNames.length} inputs and ${n} outputs`);
   const to = need(attr(node, 'output_dtype')?.s, node, 'output_dtype').toUpperCase();
-  if (td.dtype === 'STRING' || td.dtype === 'BOOL')
-    throw new Error(`omle.core/Cast: a ${td.dtype} input is not cast`);
   let f: (v: number) => number;
   if (to === 'FLOAT32') f = Math.fround;
   else if (to === 'FLOAT64') f = v => v;
   else if (to === 'INT32' || to === 'INT64') f = Math.trunc;
   else throw new Error(`omle.core/Cast: output_dtype '${to}' is not FLOAT32, FLOAT64, INT32 or INT64`);
-  const src = td.data as ArrayLike<number>;
-  put(node, 0, ns, { dtype: numericDtype(to), shape: td.shape, data: Float64Array.from(src, v => f(Number(v))) });
+  inputNames.forEach((name, k) => {
+    const td = need(ns.get(name), node, 'x');
+    if (td.dtype === 'STRING' || td.dtype === 'BOOL')
+      throw new Error(`omle.core/Cast: a ${td.dtype} input is not cast`);
+    const src = td.data as ArrayLike<number>;
+    put(node, k, ns, { dtype: numericDtype(to), shape: td.shape, data: Float64Array.from(src, v => f(Number(v))) });
+  });
 };
 
 const split: OpFn = (node, inputNames, ns, N) => {
