@@ -36,7 +36,8 @@ src/
   index.ts        public entry point
   io.ts           model loading and decoding
   ir.ts           TypeScript types mirroring the proto schema
-  validate.ts     structural validation
+  validate.ts     structural validation, and operator and function imports
+  registry_names.ts  generated: the registries' namespaces and their names
   resolve.ts      tensor/name resolution
   engine/
     executor.ts   graph execution — the DAG walk and node dispatch
@@ -57,6 +58,8 @@ tools/
                     (run with: npm run verify -- --models-dir <dir>)
 scripts/
   gen_ir_ts.py    generates src/ir.ts from omle.proto
+  gen_registry_names.mjs  generates src/registry_names.ts from omle's registries
+                          (npm run gen:registry:local, or gen:registry from GitHub)
 ```
 
 ## The proto package name

@@ -361,6 +361,19 @@ describe('executeMinMaxScaler', () => {
     expect(out[0]).toBeCloseTo(-1);   // 0 → -1
     expect(out[1]).toBeCloseTo(1);    // 10 → 1
   });
+
+  test('feature_range_min/max as f32, as a float32 model writes them', () => {
+    const ns = new Map<string, TensorData>([['x', floatTd([0, 10], [1, 2])]]);
+    executeMinMaxScaler(node([
+      { name: 'data_min', tensor: { type: { dtype: 'FLOAT32', shape: [2] }, float32_data: [0, 0] } },
+      { name: 'data_max', tensor: { type: { dtype: 'FLOAT32', shape: [2] }, float32_data: [10, 10] } },
+      { name: 'feature_range_min', f32: -3 },
+      { name: 'feature_range_max', f32: 7 },
+    ]), ['x'], ns, 1, emptyResolved());
+    const out = getFloatOut(ns);
+    expect(out[0]).toBeCloseTo(-3);   // was read as the default 0
+    expect(out[1]).toBeCloseTo(7);    // and 1
+  });
 });
 
 // ── executeNormalizer ─────────────────────────────────────────────────────────

@@ -47,6 +47,16 @@ describe('omle.core', () => {
     expect(() => run('Cast', { x: f64([1], [1]) }, [{ name: 'output_dtype', s: 'STRING' }])).toThrow(/output_dtype/);
   });
 
+  test('Cast: several inputs give one output each, in order', () => {
+    const attrs = [{ name: 'output_dtype', s: 'FLOAT32' }];
+    const o = run('Cast', { a: f64([2], [0.1, 2]), b: f64([1, 2], [0.2, 0.3]) }, attrs, ['a32', 'b32']);
+    expect(vals(o, 'a32')).toEqual([Math.fround(0.1), 2]);
+    expect(vals(o, 'b32')).toEqual([Math.fround(0.2), Math.fround(0.3)]);
+    expect(o['b32']!.shape).toEqual([1, 2]);
+    expect(() => run('Cast', { a: f64([1], [1]), b: f64([1], [2]) }, attrs, ['y']))
+      .toThrow(/one output per input/);
+  });
+
   test('Split along the last dimension', () => {
     const o = run('Split', { x: f64([2, 3], [1, 2, 3, 4, 5, 6]) }, [{ name: 'sections', ints: [1, 2] }], ['a', 'b']);
     expect(vals(o, 'a')).toEqual([1, 4]);
@@ -528,5 +538,95 @@ describe('omle.core SAMMEVote classes', () => {
     expect(vals(b, 'p')).toEqual(vals(a, 'p'));
     expect(vals(b, 'y')).toEqual(vals(a, 'y'));
     expect(vals(b, 'y')).toEqual([0, 2, 1]);
+  });
+});
+
+describe('omle.ml Linear without probabilities', () => {
+  // RidgeClassifier, a Perceptron: no post-transform, a SCORE second output.
+  function linear(coef: number[], shape: number[], task: string, x: number[], xShape: number[]) {
+    const model = {
+      inputs: [{ name: 'x' }],
+      outputs: [{ name: 'y' }, { name: 'd' }],
+      nodes: [{ name: 'n', domain: 'omle.ml', op: 'Linear', inputs: [{ name: { value: 'x' } }],
+                outputs: [{ name: 'y', role: 'PREDICTION' }, { name: 'd', role: 'SCORE' }],
+                linear: { task_type: task, coefficients: tensor(shape, coef) } }],
+    } as unknown as OMLEModel;
+    return new Engine(model).run({ x: { dtype: 'FLOAT64', shape: xShape, data: new Float64Array(x) } } as never);
+  }
+
+  test('binary: the label is d > 0 and the score is d', () => {
+    // d = 0.3 would be class 0 read as a probability (p > 0.5).
+    const o = linear([1], [1], 'BINARY', [0.3, -0.2, 0], [3, 1]);
+    expect(vals(o, 'y')).toEqual([1, 0, 0]);
+    expect(vals(o, 'd')).toEqual([0.3, -0.2, 0]);
+  });
+
+  test('multiclass: the label is the largest decision value, a tie to the smaller class', () => {
+    // W = [[1,0],[0,1],[1,1]]: [2, 1] → [2, 1, 3]; [0, 5] → [0, 5, 5].
+    const o = linear([1, 0, 0, 1, 1, 1], [3, 2], 'MULTICLASS', [2, 1, 0, 5], [2, 2]);
+    expect(vals(o, 'y')).toEqual([2, 1]);
+    expect(vals(o, 'd')).toEqual([2, 1, 3, 0, 5, 5]);
+  });
+});
+
+describe('omle.ml Linear with MODIFIED_HUBER', () => {
+  test('the label is the largest decision value, not the largest probability', () => {
+    // Decision values [1.5, 3, 0] give probabilities [0.4, 0.4, 0.2].
+    const model = {
+      inputs: [{ name: 'x' }],
+      outputs: [{ name: 'y' }, { name: 'p' }],
+      nodes: [{ name: 'n', domain: 'omle.ml', op: 'Linear', inputs: [{ name: { value: 'x' } }],
+                outputs: [{ name: 'y', role: 'PREDICTION' }, { name: 'p', role: 'PROBABILITY' }],
+                linear: { task_type: 'MULTICLASS', post_transform: 'MODIFIED_HUBER',
+                          coefficients: tensor([3, 1], [1.5, 3, 0]) } }],
+    } as unknown as OMLEModel;
+    const o = new Engine(model).run({ x: { dtype: 'FLOAT64', shape: [1, 1], data: new Float64Array([1]) } } as never);
+    (vals(o, 'p') as number[]).forEach((v, i) => expect(v).toBeCloseTo([0.4, 0.4, 0.2][i], 14));
+    expect(vals(o, 'y')).toEqual([1]);
+  });
+});
+
+// Format 0.6.2: each floating-point constant sets the precision of the
+// arithmetic it takes part in; the values it meets are widened or narrowed.
+describe('constants set the precision', () => {
+  const t32 = (data: number[]) => ({ tensor: { type: { dtype: 'FLOAT32' as const, shape: [data.length] }, float32_data: data } });
+  const t64 = (data: number[]) => ({ tensor: { type: { dtype: 'FLOAT64' as const, shape: [data.length] }, float64_data: data } });
+  const scale = (mean: ReturnType<typeof t32> | ReturnType<typeof t64>) => {
+    const model = {
+      inputs: [{ name: 'x' }], outputs: [{ name: 'y' }],
+      nodes: [{ name: 'n', domain: 'omle.feature', op: 'StandardScaler',
+                attributes: [{ name: 'mean', ...mean }],
+                inputs: [{ name: { value: 'x' } }], outputs: [{ name: 'y' }] }],
+    } as unknown as OMLEModel;
+    return new Engine(model).run({ x: { dtype: 'FLOAT64', shape: [1], data: new Float64Array([0.1]) } } as never)['y']!;
+  };
+
+  test('FLOAT32 constants narrow float64 data and give a float32 result', () => {
+    const y = scale(t32([0]));
+    expect(y.dtype).toBe('FLOAT32');
+    expect(Array.from(y.data as ArrayLike<number>)).toEqual([Math.fround(0.1)]);
+  });
+
+  test('FLOAT64 constants keep float64', () => {
+    const y = scale(t64([0]));
+    expect(y.dtype).toBe('FLOAT64');
+    expect(Array.from(y.data as ArrayLike<number>)).toEqual([0.1]);
+  });
+
+  test('a FLOAT32 literal narrows the comparison it takes part in', () => {
+    const lessThan = (literal: Record<string, number>) => {
+      const model = {
+        inputs: [{ name: 'x' }], outputs: [{ name: 'y' }],
+        nodes: [{ name: 'n', domain: 'omle.core', op: 'Derive',
+                  attributes: [{ name: 'expr', expr: { apply: { function: 'less_than', arguments: [
+                    { ref: { value: 'x' } }, { literal } ] } } }],
+                  inputs: [{ name: { value: 'x' } }], outputs: [{ name: 'y' }] }],
+      } as unknown as OMLEModel;
+      const out = new Engine(model).run({ x: { dtype: 'FLOAT64', shape: [1], data: new Float64Array([0.1]) } } as never);
+      return Array.from(out['y']!.data as ArrayLike<number>)[0];
+    };
+    // 0.1 < float32(0.1) in float64, but not once 0.1 is rounded to float32.
+    expect(lessThan({ double_value: Math.fround(0.1) })).toBe(1);
+    expect(lessThan({ float_value: Math.fround(0.1) })).toBe(0);
   });
 });

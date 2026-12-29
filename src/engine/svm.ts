@@ -22,6 +22,20 @@ export function executeSVM(
     out.labels = out.map(d => (d >= 0 ? 1 : 0));
     out.rawScores = true;
   }
+  // A multiclass linear SVM is one-vs-rest: the label is the class with the
+  // largest decision value, a tie to the smaller class. Without Platt
+  // parameters its second output is a SCORE, not a PROBABILITY, so the
+  // label cannot be derived from a probability output downstream.
+  const K = N > 0 ? out.length / N : 0;
+  if (svm.task_type === 'MULTICLASS' && K > 1 && !out.labels) {
+    const labels = new Float64Array(N);
+    for (let row = 0; row < N; row++) {
+      let best = 0;
+      for (let k = 1; k < K; k++) if (out[row * K + k] > out[row * K + best]) best = k;
+      labels[row] = best;
+    }
+    out.labels = labels;
+  }
   return out;
 }
 

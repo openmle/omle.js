@@ -43,5 +43,21 @@ export function executeLinear(
   }
 
   const scores = matmulBias(flatInputs, N, numSlots, weights, outWidth, bias);
-  return applyPostTransform(scores, linear.post_transform, outWidth);
+  const out = applyPostTransform(scores, linear.post_transform, outWidth) as
+    Float64Array & { labels?: Float64Array };
+  // A multiclass modified Huber's label is the largest decision value, not the
+  // largest probability: clipping ties the probabilities of every class whose
+  // value is 1 or more (omle-runtime does the same).
+  if (linear.post_transform === 'MODIFIED_HUBER' && outWidth > 1) {
+    const labels = new Float64Array(N);
+    for (let row = 0; row < N; row++) {
+      let best = 0;
+      for (let k = 1; k < outWidth; k++) {
+        if (scores[row * outWidth + k] > scores[row * outWidth + best]) best = k;
+      }
+      labels[row] = best;
+    }
+    out.labels = labels;
+  }
+  return out;
 }

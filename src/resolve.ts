@@ -77,7 +77,9 @@ export function resolveTensorValueSparse(
 export function expandNameRange(range: NameRange): string[] {
   const names: string[] = [];
   const width = range.width ?? 0;
-  for (let i = range.start; i < range.end; i++) {
+  // A decoded binary model leaves out a field at its default, so a range
+  // starting at 0 has no start.
+  for (let i = range.start ?? 0; i < (range.end ?? 0); i++) {
     const suffix = width > 0 ? String(i).padStart(width, '0') : String(i);
     names.push(`${range.prefix}${suffix}`);
   }

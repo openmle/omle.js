@@ -620,7 +620,7 @@ export function executeBinarizer(
   const threshAttr = getAttr(node, 'thresholds') ?? getAttr(node, 'threshold');
   const threshTd = threshAttr ? getTensorData(threshAttr, resolved) : null;
   const thresholds: Float64Array | null = threshTd ? (threshTd.data as Float64Array) : null;
-  const fallback = threshAttr?.f64 ?? 0;
+  const fallback = threshAttr?.f64 ?? threshAttr?.f32 ?? 0;
 
   const { data: inData, cols } = getMatrixInput(inputNames, namespace, N);
   const out = new Float64Array(N * cols);
@@ -643,8 +643,11 @@ export function executeMinMaxScaler(
   const dataMin = getTensorData(getAttr(node, 'data_min'), resolved);
   const dataMax = getTensorData(getAttr(node, 'data_max'), resolved);
   if (!dataMin || !dataMax) return;
-  const rangeMin = getAttr(node, 'feature_range_min')?.f64 ?? 0;
-  const rangeMax = getAttr(node, 'feature_range_max')?.f64 ?? 1;
+  // A floating-point attribute may be f32 or f64 (a float32 model's are f32).
+  const fMin = getAttr(node, 'feature_range_min');
+  const fMax = getAttr(node, 'feature_range_max');
+  const rangeMin = fMin?.f64 ?? fMin?.f32 ?? 0;
+  const rangeMax = fMax?.f64 ?? fMax?.f32 ?? 1;
   const scale = rangeMax - rangeMin;
 
   const { data: inData, cols } = getMatrixInput(inputNames, namespace, N);

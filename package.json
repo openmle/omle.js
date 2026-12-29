@@ -23,7 +23,9 @@
     "gen:ir": "python3 scripts/gen_ir_ts.py src/ir.ts",
     "gen:ir:local": "OMLE_PROTO_PATH=../omle/protobuf/omle.proto python3 scripts/gen_ir_ts.py src/ir.ts",
     "gen:proto": "node scripts/gen_proto_descriptor.mjs src/proto_descriptor.ts",
-    "gen:proto:local": "OMLE_PROTO_PATH=../omle/protobuf/omle.proto node scripts/gen_proto_descriptor.mjs src/proto_descriptor.ts"
+    "gen:proto:local": "OMLE_PROTO_PATH=../omle/protobuf/omle.proto node scripts/gen_proto_descriptor.mjs src/proto_descriptor.ts",
+    "gen:registry": "node scripts/gen_registry_names.mjs src/registry_names.ts",
+    "gen:registry:local": "OMLE_REGISTRY_PATH=../omle/registries node scripts/gen_registry_names.mjs src/registry_names.ts"
   },
   "files": [
     "dist/"

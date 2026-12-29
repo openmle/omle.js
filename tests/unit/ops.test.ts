@@ -199,3 +199,22 @@ describe('tensorToData', () => {
     expect(tensorCols(td)).toBe(3);
   });
 });
+
+describe('applyPostTransform — SIGMOID_NORMALIZED and MODIFIED_HUBER', () => {
+  // scikit-learn's SGDClassifier predict_proba; the same values as omle-runtime's test.
+  test('SIGMOID_NORMALIZED: a sigmoid per class, normalized', () => {
+    const out = applyPostTransform(new Float64Array([0.5, -1, 2]), 'SIGMOID_NORMALIZED', 3);
+    [0.35123580475706206, 0.15175586874890262, 0.49700832649403537]
+      .forEach((v, i) => expect(out[i]).toBeCloseTo(v, 14));
+  });
+  test('MODIFIED_HUBER: clipped and normalized, uniform for a row of zeros', () => {
+    const out = applyPostTransform(new Float64Array([0.4, -3, 1.5, -2, -1, -5]), 'MODIFIED_HUBER', 3);
+    [0.4117647058823529, 0, 0.5882352941176471, 1 / 3, 1 / 3, 1 / 3]
+      .forEach((v, i) => expect(out[i]).toBeCloseTo(v, 14));
+  });
+  test('one score: the value itself', () => {
+    expect(applyPostTransform(new Float64Array([0.5]), 'SIGMOID_NORMALIZED', 1)[0])
+      .toBeCloseTo(0.6224593312018546, 14);
+    expect(applyPostTransform(new Float64Array([0.4]), 'MODIFIED_HUBER', 1)[0]).toBeCloseTo(0.7, 14);
+  });
+});

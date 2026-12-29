@@ -197,6 +197,30 @@ export function applyPostTransform(
       return out;
     }
 
+    // scikit-learn's SGDClassifier predict_proba: log_loss over K > 2 classes
+    // (a sigmoid per class, normalized) and modified_huber ((clip(s, -1, 1) +
+    // 1) / 2 per class, normalized, 1/K for a row of zeros). One score: the
+    // value itself, unnormalized, as omle-runtime computes it.
+    case 'SIGMOID_NORMALIZED':
+    case 'MODIFIED_HUBER': {
+      const out = new Float64Array(scores.length);
+      for (let i = 0; i < scores.length; i++) {
+        out[i] = transform === 'SIGMOID_NORMALIZED'
+          ? 1 / (1 + Math.exp(-scores[i]))
+          : (Math.min(Math.max(scores[i], -1), 1) + 1) / 2;
+      }
+      if (outputSize > 1) {
+        for (let offset = 0; offset < out.length; offset += outputSize) {
+          let sum = 0;
+          for (let k = 0; k < outputSize; k++) sum += out[offset + k];
+          for (let k = 0; k < outputSize; k++) {
+            out[offset + k] = sum === 0 ? 1 / outputSize : out[offset + k] / sum;
+          }
+        }
+      }
+      return out;
+    }
+
     default:
       return scores;
   }

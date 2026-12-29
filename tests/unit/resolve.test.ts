@@ -32,6 +32,11 @@ describe('expandNameRange', () => {
     const r: NameRange = { prefix: 'col_', start: 2, end: 5 };
     expect(expandNameRange(r)).toEqual(['col_2', 'col_3', 'col_4']);
   });
+
+  test('a range decoded from binary has no start when it starts at 0', () => {
+    const r = { prefix: 'feature_', end: 2 } as NameRange;
+    expect(expandNameRange(r)).toEqual(['feature_0', 'feature_1']);
+  });
 });
 
 // ── expandNodeInputs ──────────────────────────────────────────────────────────

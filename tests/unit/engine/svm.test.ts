@@ -159,3 +159,21 @@ describe('executeSVM — fallthrough', () => {
     expect(out[0]).toBe(0);
   });
 });
+
+describe('executeSVM — multiclass labels without Platt parameters', () => {
+  test('a multiclass linear SVM labels each row with its largest decision value', () => {
+    // 3 classes, 2 features; coeff = [[1,0],[0,1],[1,1]]: row [2, 1] → [2, 1, 3],
+    // row [0, 5] → [0, 5, 5] (a tie between classes 1 and 2 goes to 1).
+    const svm: SVM = {
+      task_type: 'MULTICLASS',
+      linear: {
+        coefficients: tv([1, 0, 0, 1, 1, 1], [3, 2]),
+        intercept:    tv([0, 0, 0], [3]),
+      },
+    };
+    const out = executeSVM(svm, f64(2, 1, 0, 5), 2, 2, emptyResolved()) as
+      Float64Array & { labels?: Float64Array };
+    expectClose(out, [2, 1, 3, 0, 5, 5]);
+    expect(Array.from(out.labels!)).toEqual([2, 1]);
+  });
+});
