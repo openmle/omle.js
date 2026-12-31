@@ -650,6 +650,80 @@ const kernelPCA: OpFn = (node, inputNames, ns, N, resolved) => {
   putNum(node, 0, ns, N, y, A.rows);
 };
 
+// Solves A_PP z_P = b_P for the coordinates in P (z is 0 elsewhere) by
+// Cholesky; false when A_PP is not positive definite.
+function solvePassive(A: Float64Array, b: Float64Array, P: Uint8Array, k: number, z: Float64Array): boolean {
+  const idx: number[] = [];
+  for (let t = 0; t < k; t++) if (P[t]) idx.push(t);
+  const p = idx.length, L = new Float64Array(p * p);
+  for (let i = 0; i < p; i++)
+    for (let j = 0; j <= i; j++) {
+      let s = A[idx[i]! * k + idx[j]!]!;
+      for (let c = 0; c < j; c++) s -= L[i * p + c]! * L[j * p + c]!;
+      if (i === j) {
+        if (!(s > 0)) return false;
+        L[i * p + i] = Math.sqrt(s);
+      } else L[i * p + j] = s / L[j * p + j]!;
+    }
+  const y = new Float64Array(p);
+  for (let i = 0; i < p; i++) {
+    let s = b[idx[i]!]!;
+    for (let c = 0; c < i; c++) s -= L[i * p + c]! * y[c]!;
+    y[i] = s / L[i * p + i]!;
+  }
+  z.fill(0);
+  for (let i = p - 1; i >= 0; i--) {
+    let s = y[i]!;
+    for (let c = i + 1; c < p; c++) s -= L[c * p + i]! * z[idx[c]!]!;
+    z[idx[i]!] = s / L[i * p + i]!;
+  }
+  return true;
+}
+
+// The minimizer over w >= 0 of 0.5 w'Aw - b'w by the Lawson-Hanson
+// active-set method on the normal equations (omle-runtime's nnls_normal):
+// exact however badly A is conditioned. False when a subproblem is not
+// positive definite.
+function nnlsNormal(A: Float64Array, b: Float64Array, k: number, w: Float64Array): boolean {
+  const P = new Uint8Array(k), z = new Float64Array(k);
+  w.fill(0);
+  const tol = 16 * k * Number.EPSILON;
+  for (let outer = 0; outer < 3 * k + 3; outer++) {
+    let best = -1, bestG = 0;
+    for (let t = 0; t < k; t++) {
+      let s = b[t]!, scale = Math.abs(b[t]!);
+      for (let u = 0; u < k; u++) {
+        s -= A[t * k + u]! * w[u]!;
+        scale += Math.abs(A[t * k + u]! * w[u]!);
+      }
+      if (!P[t] && s > tol * scale && s > bestG) { best = t; bestG = s; }
+    }
+    if (best < 0) return true;
+    P[best] = 1;
+    for (let inner = 0; inner <= k; inner++) {
+      if (!solvePassive(A, b, P, k, z)) return false;
+      let feasible = true;
+      for (let t = 0; t < k; t++) if (P[t] && !(z[t]! > 0)) feasible = false;
+      if (feasible) { w.set(z); break; }
+      if (inner === 0 && z[best]! <= 0) { P[best] = 0; return true; }
+      // Step toward z until the first passive coordinate reaches 0; it, and
+      // any other the step takes to 0, leave the passive set.
+      let alpha = 1, hit = -1;
+      for (let t = 0; t < k; t++)
+        if (P[t] && z[t]! <= 0) {
+          const a = w[t]! / (w[t]! - z[t]!);
+          if (hit < 0 || a < alpha) { alpha = a; hit = t; }
+        }
+      for (let t = 0; t < k; t++) {
+        if (!P[t]) continue;
+        w[t] = w[t]! + alpha * (z[t]! - w[t]!);
+        if (t === hit || w[t]! <= 0) { w[t] = 0; P[t] = 0; }
+      }
+    }
+  }
+  return true;
+}
+
 const nmf: OpFn = (node, inputNames, ns, N, resolved) => {
   const { x, F } = dense(inputNames, ns, N);
   const H = need(matrix(node, 'components', resolved), node, 'components');
@@ -669,7 +743,10 @@ const nmf: OpFn = (node, inputNames, ns, N, resolved) => {
       for (let f = 0; f < F; f++) s += H.m[t * F + f]! * x[r * F + f]!;
       b[t] = s - l1;
     }
-    // Coordinate descent from w = 0 until no coordinate moves.
+    // Exactly, by an active-set solve. Coordinate descent, the fallback when
+    // A is only positive semidefinite, converges at about 1 - 1/cond(A) per
+    // sweep: its cap stopped it far from the minimum on badly scaled columns.
+    if (nnlsNormal(A, b, k, w)) { y.set(w, r * k); continue; }
     w.fill(0);
     for (let sweep = 0; sweep < 100000; sweep++) {
       let moved = false;
@@ -803,6 +880,10 @@ const knnImputer: OpFn = (node, inputNames, ns, N, resolved) => {
     for (let i = 0; i < M; i++) { const v = tx[i * F + f]!; if (!Number.isNaN(v)) { s += v; n++; } }
     if (n > 0) colMean[f] = s / n;
   }
+  // A FLOAT32 node (its constants float32) reads float32 inputs; it then
+  // rounds where the spec's float32 rule says, scikit-learn's float32 steps.
+  const f32 = inputNames.every(n => ns.get(n)?.dtype === 'FLOAT32');
+  const r32 = f32 ? Math.fround : (v: number) => v;
   const y = Float64Array.from(x);
   const dist = new Float64Array(M);
   for (let s = 0; s < N; s++) {
@@ -816,9 +897,13 @@ const knnImputer: OpFn = (node, inputNames, ns, N, resolved) => {
         for (let f = 0; f < F; f++) {
           const q = x[s * F + f]!, t = tx[i * F + f]!;
           if (Number.isNaN(q) || Number.isNaN(t)) continue;
-          sq += (q - t) ** 2; cnt++;
+          if (f32) { const d = Math.fround(q - t); sq = Math.fround(sq + Math.fround(d * d)); }
+          else sq += (q - t) ** 2;
+          cnt++;
         }
-        dist[i] = cnt > 0 ? Math.sqrt(sq * F / cnt) : NaN;
+        dist[i] = cnt === 0 ? NaN
+          : f32 ? Math.fround(Math.sqrt(Math.fround(Math.fround(sq * F) / cnt)))
+            : Math.sqrt(sq * F / cnt);
         continue;
       }
       // scikit-learn's nan_euclidean_distances, in its order.
@@ -828,13 +913,17 @@ const knnImputer: OpFn = (node, inputNames, ns, N, resolved) => {
         const qm = Number.isNaN(q), tm = Number.isNaN(t);
         const q0 = qm ? 0 : q, t0 = tm ? 0 : t;
         dot += q0 * t0; xx += q0 * q0; yy += t0 * t0;
-        if (tm) xMy += q0 * q0;
-        if (qm) yMx += t0 * t0;
+        if (tm) xMy = r32(xMy + r32(q0 * q0));
+        if (qm) yMx = r32(yMx + r32(t0 * t0));
         if (!qm && !tm) cnt++;
       }
-      let sq = Math.max(0, (-2 * dot + xx) + yy);
-      sq -= xMy; sq -= yMx; sq = Math.max(0, sq);
-      dist[i] = cnt > 0 ? Math.sqrt(sq / cnt * F) : NaN;
+      // In float32 the first max is computed in float64 and rounded, then
+      // the rest is float32 (scikit-learn's _euclidean_distances_upcast).
+      let sq = r32(Math.max(0, (-2 * dot + xx) + yy));
+      sq = r32(sq - xMy); sq = r32(sq - yMx); sq = Math.max(0, sq);
+      dist[i] = cnt === 0 ? NaN
+        : f32 ? Math.fround(Math.sqrt(Math.fround(Math.fround(sq / cnt) * F)))
+          : Math.sqrt(sq / cnt * F);
     }
     for (const f of missing) {
       const donors: number[] = [];
@@ -858,10 +947,10 @@ const knnImputer: OpFn = (node, inputNames, ns, N, resolved) => {
       for (const i of chosen) {
         const d = dist[i]!;
         if (Number.isNaN(d)) continue;
-        const w = !useDistance ? 1 : anyZero ? (d === 0 ? 1 : 0) : 1 / d;
-        numer += w * tx[i * F + f]!; den += w;
+        const w = !useDistance ? 1 : anyZero ? (d === 0 ? 1 : 0) : r32(1 / d);
+        numer = r32(numer + r32(w * tx[i * F + f]!)); den = r32(den + w);
       }
-      y[s * F + f] = numer / den;
+      y[s * F + f] = r32(numer / den);
     }
   }
   putColumns(node, inputNames, ns, N, y, F);

@@ -42,12 +42,6 @@ export function inputFeatures(inp: InputSpec): InputFeature[] {
     .map(feature => ({ feature, name: feature.name, col: feature.index ?? 0 }));
 }
 
-/** The values the inputs' features add to the graph: a matrix input's feature names. */
-export function featureValueNames(model: OMLEModel): string[] {
-  return (model.inputs ?? []).filter(i => !isColumnInput(i))
-    .flatMap(i => inputFeatures(i).map(f => f.name));
-}
-
 // ── One value ────────────────────────────────────────────────────────────────
 
 const isString = (s: Scalar | undefined) => s?.string_value !== undefined;
@@ -172,7 +166,7 @@ export function applyInputFeatures(model: OMLEModel, namespace: Map<string, Tens
     const strings = src.dtype === 'STRING';
     const data = src.data as ArrayLike<unknown>;
     const whole: unknown[] | Float64Array = strings ? Array.from(data) : Float64Array.from(data as ArrayLike<number>, Number);
-    for (const { feature, name, col } of feats) {
+    for (const { feature, col } of feats) {
       if (col < 0 || col >= cols) continue;
       const rule = new FeatureRule(feature);
       const out: (string | null)[] | Float64Array = strings ? new Array<string | null>(N) : new Float64Array(N);
@@ -183,11 +177,10 @@ export function applyInputFeatures(model: OMLEModel, namespace: Map<string, Tens
         (out as unknown[])[r] = v;
         (whole as unknown[])[r * cols + col] = v;
       }
-      if (column) {
+      // A matrix's features name its columns, read through field references;
+      // they are not values of their own.
+      if (column)
         namespace.set(inp.name, { dtype: strings ? 'STRING' : 'FLOAT64', shape: [N], data: out } as TensorData);
-      } else {
-        namespace.set(name, { dtype: strings ? 'STRING' : 'FLOAT64', shape: [N], data: out } as TensorData);
-      }
     }
     if (!column) namespace.set(inp.name, { ...src, dtype: strings ? 'STRING' : 'FLOAT64', data: whole } as TensorData);
   }

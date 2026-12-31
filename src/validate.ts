@@ -4,8 +4,7 @@
 // Does not throw — callers can decide how to handle issues.
 
 import type { OMLEModel, Node, TensorRef, TensorValue, DefineFunction, Apply } from './ir.js';
-import { expandNodeInputs, expandFeatures } from './resolve.js';
-import { featureValueNames } from './features.js';
+import { expandNodeInputs, expandFeatures, checkFieldReferences } from './resolve.js';
 import { FORMAT_VERSION } from './proto_descriptor.js';
 import { OPERATOR_NAMESPACES, FUNCTION_NAMESPACES } from './registry_names.js';
 
@@ -34,6 +33,11 @@ export function validate(model: OMLEModel): ValidationResult {
   checkTensorEntries(model, issues);
   checkFeatures(model, issues);
   checkNodes(model, issues);
+  // A 0.6 document wrote a linear transform with task_type unspecified (rule
+  // 16.3.5 is 0.7's): see checkTaskTypes.
+  const fv = parseFormatVersion(model.metadata?.format_version ?? '');
+  checkTaskTypes(model.nodes ?? [], 'nodes', issues, !!fv && fv[0] === 0 && fv[1] < 7);
+  checkFieldRefs(model, issues);
   checkFunctions(model, issues);
   checkOutputResolution(model, issues);
   checkOperatorImports(model, issues);
@@ -71,18 +75,37 @@ export function parseFormatVersion(value: string): [number, number, number] | nu
 }
 
 /**
- * Whether this library reads a model declaring `value`, by the rule omle.proto
- * states (and omle/_format.py applies, so the two validators agree). Before 1.0
- * (MAJOR 0) every MINOR may renumber fields, so only FORMAT_VERSION's MINOR is
- * read; from 1.0, the same MAJOR and a MINOR no newer.
+ * The oldest format whose field numbers this one keeps (omle's
+ * OLDEST_FORMAT_VERSION). Before 1.0 a MINOR may renumber fields, and 0.6 did,
+ * so a document older than this decodes into the wrong fields without an error.
  */
-export function isSupportedFormat(value: string): boolean {
+export const OLDEST_FORMAT_VERSION = '0.6.0';
+
+/**
+ * Whether this library may read a model declaring `value` at all, by the rule
+ * omle.proto states (and omle/_format.py applies, so the two validators
+ * agree): the same MAJOR as FORMAT_VERSION and a MINOR no older than
+ * OLDEST_FORMAT_VERSION's. A newer MINOR is readable, but see
+ * isSupportedFormat. An empty version is accepted.
+ */
+export function isReadableFormat(value: string): boolean {
   if (!value) return true;
   const v = parseFormatVersion(value);
-  const cur = parseFormatVersion(FORMAT_VERSION);
-  if (!v || !cur) return false;
-  if (cur[0] === 0) return v[0] === 0 && v[1] === cur[1];
-  return v[0] === cur[0] && v[1] <= cur[1];
+  const cur = parseFormatVersion(FORMAT_VERSION)!;
+  const oldest = parseFormatVersion(OLDEST_FORMAT_VERSION)!;
+  if (!v) return false;
+  return v[0] === cur[0] && v[1] >= oldest[1];
+}
+
+/**
+ * Whether this library implements the version a model declares: readable and
+ * a MINOR no newer than FORMAT_VERSION's (an older one keeps its meaning). A
+ * newer MINOR may use fields this library cannot see.
+ */
+export function isSupportedFormat(value: string): boolean {
+  if (!isReadableFormat(value)) return false;
+  if (!value) return true;
+  return parseFormatVersion(value)![1] <= parseFormatVersion(FORMAT_VERSION)![1];
 }
 
 function checkMetadata(model: OMLEModel, issues: ValidationIssue[]) {
@@ -97,14 +120,16 @@ function checkMetadata(model: OMLEModel, issues: ValidationIssue[]) {
     err(issues, 'metadata.format_version', `Malformed format_version: ${ver}`);
     return;
   }
-  // Before 1.0 another MINOR may number its fields differently, so nothing in
-  // the document can be trusted, verification cases included: an error.
-  if (!isSupportedFormat(ver) && parseFormatVersion(FORMAT_VERSION)![0] === 0) {
+  // Older than OLDEST_FORMAT_VERSION, or another MAJOR: its fields may be
+  // numbered differently, so nothing in the document can be trusted,
+  // verification cases included: an error.
+  if (!isReadableFormat(ver)) {
     err(issues, 'metadata.format_version',
-      `format_version ${ver} is not ${FORMAT_VERSION}: before 1.0 a consumer reads only its own MINOR`);
+      `format_version ${ver} cannot be read by this library (${FORMAT_VERSION}), which reads ` +
+        `${OLDEST_FORMAT_VERSION} through ${FORMAT_VERSION} (and newer MINORs of its MAJOR); re-export the model`);
     return;
   }
-  // From 1.0: a warning, not an error, and only when the model carries no
+  // A newer MINOR: a warning, not an error, and only when the model carries no
   // verification cases: those let a runtime show it reads the model correctly,
   // whatever it declares. Matches omle/validation.py.
   if (!isSupportedFormat(ver) && !model.verification) {
@@ -206,10 +231,8 @@ function checkFeatures(model: OMLEModel, issues: ValidationIssue[]) {
 
 function checkNodes(model: OMLEModel, issues: ValidationIssue[]) {
   const tensorIds = new Set((model.tensor_entries ?? []).map(e => e.id));
+  // A feature adds no value: a matrix input's features name its columns.
   const available = new Set((model.inputs ?? []).map(i => i.name));
-
-  // A matrix input's feature names
-  for (const name of featureValueNames(model)) available.add(name);
 
   const nodeNames = new Set<string>();
   for (const [i, node] of (model.nodes ?? []).entries()) {
@@ -245,6 +268,73 @@ function checkNodes(model: OMLEModel, issues: ValidationIssue[]) {
 
     // Check TensorRefs in body
     checkNodeBodyRefs(node, path, tensorIds, issues);
+  }
+}
+
+const TASK_BODIES = ['tree', 'tree_ensemble', 'naive_bayes', 'clustering', 'svm',
+  'neural_network', 'anomaly_detection'] as const;
+
+/** Rules 16.0.1 and 16.3.5-16.3.7: a Linear's task_type is set, TRANSFORM
+ *  (a linear transform) is for Linear only, and only a transform gives a
+ *  TRANSFORMED_VALUE output. Composites' internal nodes too. */
+function checkTaskTypes(nodes: Node[], base: string, issues: ValidationIssue[], before07 = false) {
+  for (const [i, node] of nodes.entries()) {
+    const path = `${base}[${i}]`;
+    for (const key of TASK_BODIES) {
+      const body = node[key] as { task_type?: string; trees?: { task_type?: string }[] } | undefined;
+      if (!body) continue;
+      const tasks = [body.task_type, ...(key === 'tree_ensemble' ? (body.trees ?? []).map(t => t.task_type) : [])];
+      if (tasks.includes('TRANSFORM')) {
+        err(issues, `${path}.${key}.task_type`, 'task_type TRANSFORM is defined for Linear only (rule 16.0.1)');
+      }
+    }
+    const lin = node.linear;
+    if (lin) {
+      let task = lin.task_type ?? 'TASK_TYPE_UNSPECIFIED';
+      const outs = node.outputs ?? [];
+      // 0.6 left task_type optional and wrote a linear transform without one:
+      // a Linear whose outputs are transformed values (or have no role) is a
+      // TRANSFORM; any other had no task_type rule in 0.6.
+      const transformRoles = outs.every(o => !o.role || o.role === 'TRANSFORMED_VALUE'
+        || o.role === 'OUTPUT_ROLE_UNSPECIFIED');
+      const exempt = task === 'TASK_TYPE_UNSPECIFIED' && before07 && !transformRoles;
+      if (task === 'TASK_TYPE_UNSPECIFIED' && before07 && transformRoles) task = 'TRANSFORM';
+      if (exempt) {
+        // No task-type rule for it in 0.6.
+      } else if (task === 'TASK_TYPE_UNSPECIFIED') {
+        err(issues, `${path}.linear.task_type`,
+          "a Linear's task_type must be set; a linear transform is TRANSFORM (rule 16.3.5)");
+      } else if (task !== 'TRANSFORM') {
+        outs.forEach((o, k) => {
+          if (o.role === 'TRANSFORMED_VALUE') {
+            err(issues, `${path}.outputs[${k}].role`,
+              `a ${task} Linear gives no TRANSFORMED_VALUE output (rule 16.3.7)`);
+          }
+        });
+      } else {
+        if (outs.length !== 1) {
+          err(issues, `${path}.outputs`, `a TRANSFORM Linear gives exactly one output, not ${outs.length} (rule 16.3.6)`);
+        }
+        outs.forEach((o, k) => {
+          if (o.role && o.role !== 'TRANSFORMED_VALUE' && o.role !== 'OUTPUT_ROLE_UNSPECIFIED') {
+            err(issues, `${path}.outputs[${k}].role`,
+              `a TRANSFORM Linear's output has role TRANSFORMED_VALUE, not ${o.role} (rule 16.3.6)`);
+          }
+          const b = o.binding;
+          if (b && (b.target_name || b.values?.length || b.rank || Object.keys(b.attributes ?? {}).length)) {
+            err(issues, `${path}.outputs[${k}].binding`, "a TRANSFORM Linear's output has no binding (rule 16.3.6)");
+          }
+        });
+        const post = lin.post_transform;
+        if (post && post !== 'IDENTITY' && post !== 'POST_TRANSFORM_UNSPECIFIED') {
+          err(issues, `${path}.linear.post_transform`, `a TRANSFORM Linear has no post_transform, not ${post} (rule 16.3.6)`);
+        }
+        for (const f of ['weight_covariances', 'noise_precision'] as const) {
+          if (lin[f]) err(issues, `${path}.linear.${f}`, `a TRANSFORM Linear has no ${f} (rule 16.3.6)`);
+        }
+      }
+    }
+    if (node.composite) checkTaskTypes(node.composite.nodes ?? [], `${path}.composite.nodes`, issues, before07);
   }
 }
 
@@ -312,6 +402,27 @@ function checkNodeBodyRefs(
       checkRef(b.svm.kernel.support_vectors, `${path}.svm.kernel.support_vectors`);
       checkRef(b.svm.kernel.dual_coefficients, `${path}.svm.kernel.dual_coefficients`);
     }
+  }
+}
+
+// Field references (rules 8.9-8.12, 11.17): the first that does not name one
+// column of an [N, D] value is an error; a field name given to more than one
+// column of an output, which no reference can name, a warning.
+function checkFieldRefs(model: OMLEModel, issues: ValidationIssue[]) {
+  try {
+    checkFieldReferences(model);
+  } catch (e) {
+    err(issues, 'nodes', `${(e as Error).message} (rule 8.9 / 11.17)`);
+  }
+  for (const [path, node] of walkNodes(model.nodes)) {
+    (node.outputs ?? []).forEach((out, j) => {
+      const names = (out.field_names ?? []).filter(n => n);
+      const dups = [...new Set(names.filter((n, i) => names.indexOf(n) !== i))].sort();
+      if (dups.length > 0)
+        warn(issues, `${path}.outputs[${j}].field_names`,
+             `Field names ${JSON.stringify(dups)} are given to more than one column, so no ` +
+             'reference can name them (rule 8.12)');
+    });
   }
 }
 
@@ -388,7 +499,6 @@ function checkFunctionCycles(fns: DefineFunction[], issues: ValidationIssue[]) {
 
 function checkOutputResolution(model: OMLEModel, issues: ValidationIssue[]) {
   const available = new Set((model.inputs ?? []).map(i => i.name));
-  for (const name of featureValueNames(model)) available.add(name);
   for (const node of model.nodes ?? []) {
     for (const out of node.outputs ?? []) {
       if (out.name) available.add(out.name);

@@ -5,9 +5,14 @@ on:
     branches: ["**"]
   pull_request:
     branches: ["**"]
+  # A pull request from a branch of this repository is already tested by the
+  # push to that branch, and with "Require branches to be up to date before
+  # merging" that push holds what will be merged. So every job runs on a
+  # pull_request event only for a fork, whose pushes are not tested here.
 
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.2.2
@@ -33,6 +38,7 @@ jobs:
   # change that has not merged yet is not tested here; run the same two
   # commands locally against your checkouts (see tools/verify_engine.ts).
   cross-check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.2.2

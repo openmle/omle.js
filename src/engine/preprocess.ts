@@ -465,26 +465,9 @@ export function executeTakeSlots(
   namespace: Map<string, TensorData>,
   N: number,
 ): void {
-  // Name-based selection: look up each named column directly from the namespace.
-  // The composite executor populates the namespace with individual schema feature
-  // entries so that string-keyed TakeSlots (from ColumnTransformer) can find them.
-  const namesAttr = getAttr(node, 'names');
-  const names: string[] = textList(namesAttr?.strings ?? []);
-  if (names.length > 0) {
-    const outCols = names.length;
-    const out = new Float64Array(N * outCols);
-    for (let ci = 0; ci < outCols; ci++) {
-      const td = namespace.get(names[ci]);
-      if (!td) throw new Error(`TakeSlots "${node.name}": unknown column "${names[ci]}"`);
-      const src = td.data as Float64Array;
-      const srcCols = tensorCols(td);
-      for (let row = 0; row < N; row++) {
-        out[row * outCols + ci] = src[row * srcCols];
-      }
-    }
-    publishMatrix(node, out, N, outCols, namespace);
-    return;
-  }
+  // Names are its inputs' column names, which resolve() turns into indices.
+  if (getAttr(node, 'names'))
+    throw new Error(`TakeSlots "${node.name}": names were not resolved to its inputs' columns`);
 
   // Index-based selection.
   const indices: number[] = getAttr(node, 'indices')?.ints ?? [];

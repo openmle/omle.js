@@ -1,20 +1,22 @@
 // Unit tests for src/validate.ts — metadata.format_version handling.
 //
 // The rule matches omle/_format.py: the same MAJOR as FORMAT_VERSION and a MINOR
-// no newer (an older one keeps its meaning); anything else is a warning, and
-// only for a model with no verification cases. FORMAT_VERSION is generated from omle.proto's header, and
+// no newer, back to OLDEST_FORMAT_VERSION (an older one keeps its meaning), is
+// valid; a newer MINOR is a warning, and only for a model with no verification
+// cases; an older MINOR than that, or another MAJOR, is an error. FORMAT_VERSION is generated from omle.proto's header, and
 // every version below is computed from it, so a format bump needs no edit here.
 
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { describe, test, expect } from 'vitest';
-import { validate, isSupportedFormat, parseFormatVersion } from '../../src/validate.js';
+import { validate, isReadableFormat, isSupportedFormat, parseFormatVersion, OLDEST_FORMAT_VERSION } from '../../src/validate.js';
 import { FORMAT_VERSION } from '../../src/proto_descriptor.js';
 import { OPERATOR_NAMESPACES, FUNCTION_NAMESPACES } from '../../src/registry_names.js';
-import type { OMLEModel, Node } from '../../src/ir.js';
+import type { OMLEModel, Node, NodeOutput } from '../../src/ir.js';
 
 const [MAJOR, MINOR] = parseFormatVersion(FORMAT_VERSION)!;
 const NEWER_MINOR = `${MAJOR}.${MINOR + 1}.0`;
 const NEWER_MAJOR = `${MAJOR + 1}.0.0`;
+const OLDEST_MINOR = parseFormatVersion(OLDEST_FORMAT_VERSION)![1];
 
 function issuesFor(format_version?: string, verification?: OMLEModel['verification']) {
   const model = { metadata: { name: 'm', format_version }, verification } as OMLEModel;
@@ -49,23 +51,48 @@ describe('format_version', () => {
     }
   });
 
-  test('before 1.0 any other MINOR or MAJOR is an error: its fields may be numbered otherwise', () => {
-    if (MAJOR !== 0) return;
-    const older = Array.from({ length: MINOR }, (_, m) => `${MAJOR}.${m}.0`);
-    for (const v of [...older, NEWER_MINOR, NEWER_MAJOR]) {
-      expect(isSupportedFormat(v)).toBe(false);
+  test('an older MINOR back to the oldest readable one is valid, without a warning', () => {
+    for (let m = OLDEST_MINOR; m < MINOR; m++) {
+      for (const v of [`${MAJOR}.${m}.0`, `${MAJOR}.${m}.3`]) {
+        expect(isSupportedFormat(v)).toBe(true);
+        const { result, errors, warnings } = issuesFor(v);
+        expect(errors).toEqual([]);
+        expect(warnings).toEqual([]);
+        expect(result.valid).toBe(true);
+      }
+    }
+  });
+
+  test('a newer MINOR is a warning, not an error', () => {
+    expect(isReadableFormat(NEWER_MINOR)).toBe(true);
+    expect(isSupportedFormat(NEWER_MINOR)).toBe(false);
+    const { result, errors, warnings } = issuesFor(NEWER_MINOR);
+    expect(errors).toEqual([]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.message).toContain(NEWER_MINOR);
+    expect(result.valid).toBe(true);
+  });
+
+  test('verification cases settle a newer MINOR', () => {
+    const verification = { cases: [{ inputs: [], expected_outputs: [] }] } as unknown as OMLEModel['verification'];
+    const { errors, warnings } = issuesFor(NEWER_MINOR, verification);
+    expect(errors).toEqual([]);
+    expect(warnings).toEqual([]);
+  });
+
+  test('an older MINOR than the oldest readable one, or another MAJOR, is an error', () => {
+    const older = Array.from({ length: OLDEST_MINOR }, (_, m) => `${MAJOR}.${m}.0`);
+    const verification = { cases: [{ inputs: [], expected_outputs: [] }] } as unknown as OMLEModel['verification'];
+    for (const v of [...older, NEWER_MAJOR]) {
+      expect(isReadableFormat(v)).toBe(false);
       const { result, errors } = issuesFor(v);
       expect(errors).toHaveLength(1);
       expect(errors[0]?.message).toContain(v);
       expect(errors[0]?.message).toContain(FORMAT_VERSION);
       expect(result.valid).toBe(false);
+      // Its verification cases were decoded against the wrong field numbers too.
+      expect(issuesFor(v, verification).errors).toHaveLength(1);
     }
-  });
-
-  test('before 1.0 verification cases do not rescue another MINOR', () => {
-    if (MAJOR !== 0) return;
-    const verification = { cases: [{ inputs: [], expected_outputs: [] }] } as unknown as OMLEModel['verification'];
-    expect(issuesFor(NEWER_MINOR, verification).errors).toHaveLength(1);
   });
 
   test('a malformed version is an error', () => {
@@ -201,5 +228,64 @@ describe('imports', () => {
     const fn = { name: 'f', parameters: [], body: { apply: { function: 'exp', arguments: [] } } };
     expect(validate(model([], { functions: [fn] } as Partial<OMLEModel>)).errors.map(e => e.path))
       .toEqual(['functions[0]("f").body']);
+  });
+});
+
+describe('Linear task types (rules 16.0.1, 16.3.5-16.3.7)', () => {
+  function linear(linearBody: Record<string, unknown>, outputs: Node['outputs'] = [{ name: 'y' }],
+    format_version = FORMAT_VERSION): OMLEModel {
+    return {
+      metadata: { name: 'm', format_version },
+      inputs: [{ name: 'x' }],
+      nodes: [{ name: 'lin', domain: 'omle.ml', op: 'Linear', inputs: [{ name: 'x' }], outputs,
+        linear: { coefficients: { id: 'w' }, ...linearBody } } as unknown as Node],
+    } as unknown as OMLEModel;
+  }
+  const ruleErrors = (m: OMLEModel, rule: string) =>
+    validate(m).errors.filter(e => e.message.includes(`rule ${rule}`));
+
+  test('a TRANSFORM Linear with one TRANSFORMED_VALUE or unset-role output passes', () => {
+    for (const role of ['TRANSFORMED_VALUE', undefined]) {
+      const m = linear({ task_type: 'TRANSFORM' }, [{ name: 'y', role } as NodeOutput]);
+      expect(validate(m).errors.filter(e => /rule 16\./.test(e.message))).toEqual([]);
+    }
+  });
+
+  test('a Linear needs a task type', () => {
+    expect(ruleErrors(linear({}), '16.3.5')).toHaveLength(1);
+  });
+
+  test('in a 0.6 document a Linear without a task type is a TRANSFORM, as 0.6 wrote it', () => {
+    for (const role of ['TRANSFORMED_VALUE', undefined]) {
+      const m = linear({}, [{ name: 'y', role } as NodeOutput], '0.6.2');
+      expect(validate(m).errors.filter(e => /rule 16\./.test(e.message))).toEqual([]);
+    }
+    // Checked as one.
+    expect(ruleErrors(linear({ post_transform: 'SIGMOID' }, [{ name: 'y' }], '0.6.2'), '16.3.6')).toHaveLength(1);
+    // Any other had no task-type rule in 0.6.
+    const pred = linear({}, [{ name: 'y', role: 'PREDICTION' } as NodeOutput], '0.6.2');
+    expect(validate(pred).errors.filter(e => /rule 16\./.test(e.message))).toEqual([]);
+  });
+
+  test('a TRANSFORM Linear predicts nothing', () => {
+    expect(ruleErrors(linear({ task_type: 'TRANSFORM' },
+      [{ name: 'y' }, { name: 'p', role: 'PROBABILITY' }]), '16.3.6').length).toBeGreaterThan(0);
+    expect(ruleErrors(linear({ task_type: 'TRANSFORM', post_transform: 'SIGMOID' }), '16.3.6')).toHaveLength(1);
+    expect(ruleErrors(linear({ task_type: 'TRANSFORM' },
+      [{ name: 'y', binding: { target_name: 't' } }]), '16.3.6')).toHaveLength(1);
+  });
+
+  test('only a transform gives TRANSFORMED_VALUE', () => {
+    expect(ruleErrors(linear({ task_type: 'REGRESSION' },
+      [{ name: 'y', role: 'TRANSFORMED_VALUE' }]), '16.3.7')).toHaveLength(1);
+  });
+
+  test('TRANSFORM is for Linear only, in composites too', () => {
+    const m = linear({ task_type: 'TRANSFORM' });
+    m.nodes!.push({ name: 'c', inputs: [{ name: 'x' }], outputs: [{ name: 'z' }],
+      composite: { nodes: [{ name: 't', op: 'Tree', outputs: [{ name: 'q' }],
+        tree: { task_type: 'TRANSFORM' } }] } } as unknown as Node);
+    const errs = ruleErrors(m, '16.0.1');
+    expect(errs.map(e => e.path)).toEqual(['nodes[1].composite.nodes[0].tree.task_type']);
   });
 });

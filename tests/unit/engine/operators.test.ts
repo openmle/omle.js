@@ -178,6 +178,38 @@ describe('omle.feature', () => {
   });
 });
 
+describe('omle.feature NMF', () => {
+  test('nearly parallel components are solved exactly', () => {
+    // cond(H H^T) ~ 3e8: coordinate descent from 0 needs ~1e9 sweeps. x = 2 h0
+    // + 3 h1 is interior, [2, 3]; x = 3 h1 - 0.5 h0 is on the boundary.
+    const d = 1 / 4096;
+    const o = run('NMF', { x: f64([2, 3], [5, 5 + 3 * d, 5, 2.5, 2.5 + 3 * d, 2.5]) },
+      [{ name: 'components', ...tensor([2, 3], [1, 1, 1, 1, 1 + d, 1]) }]);
+    const y = vals(o) as number[];
+    expect(y[0]).toBeCloseTo(2, 6);
+    expect(y[1]).toBeCloseTo(3, 6);
+    expect(y[2]).toBe(0);
+    expect(y[3]).toBeCloseTo((2.5 + (1 + d) * (2.5 + 3 * d) + 2.5) / (2 + (1 + d) ** 2), 6);
+  });
+});
+
+describe('omle.feature KNNImputer', () => {
+  // Every training row is at distance 1 from the query in column 1: donors
+  // come in row order (scikit-learn's argpartition leaves ties to numpy).
+  // Float32 constants make a float32 node, whose output is FLOAT32.
+  const train = { tensor: { type: { dtype: 'FLOAT32' as const, shape: [4, 2] },
+                            float32_data: [10, 2, 20, 0, 30, 2, 40, 0] } };
+  for (const formula of ['direct', 'expanded'])
+    for (const k of [1, 2])
+      test(`ties by training row, float32 (${formula}, n_neighbors ${k})`, () => {
+        const o = run('KNNImputer', { x: f64([1, 2], [NaN, 1]) }, [
+          { name: 'train_features', ...train }, { name: 'n_neighbors', i: k },
+          { name: 'weights', s: 'distance' }, { name: 'distance_formula', s: formula }]);
+        expect(o['y']!.dtype).toBe('FLOAT32');
+        expect(vals(o)[0]).toBe(k === 1 ? 10 : 15);
+      });
+});
+
 describe('omle.text', () => {
   const x = strs([2], ['  ÜBER\t Straße  ', 'a.b.a']);
   test('Lowercase: full Unicode', () =>

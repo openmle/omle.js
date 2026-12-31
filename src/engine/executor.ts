@@ -6,7 +6,7 @@
 
 import type { OMLEModel, Node, Tensor, VerificationCase, TensorRef, NodeOutput } from '../ir.js';
 import { scalarToNumber } from '../ir.js';
-import type { ResolvedModel } from '../resolve.js';
+import type { FieldExtraction, ResolvedModel } from '../resolve.js';
 import { resolve, expandNodeInputs, resolveTensorValue } from '../resolve.js';
 import type { TensorData } from './ops.js';
 import { tensorToData, tensorCols, sparseToData } from './ops.js';
@@ -323,9 +323,30 @@ function executeNodes(
   record?: { steps: StepSnapshot[]; limit: number },
 ) {
   for (const node of nodes) {
+    for (const f of resolved.fieldExtractions?.get(node) ?? [])
+      namespace.set(f.name, fieldColumn(namespace.get(f.value), f, node));
     if (record) record.steps.push(snapshotNode(node, namespace, N, resolved, record.limit));
     else executeNode(node, namespace, N, resolved);
   }
+}
+
+/** One column of a value, keeping its dtype, for a field reference. */
+function fieldColumn(td: TensorData | undefined, f: FieldExtraction, node: Node): TensorData {
+  if (!td) throw new Error(`${node.name}: unknown input "${f.value}" for field reference "${f.name}"`);
+  const rows = td.shape[0] ?? 0;
+  const cols = td.shape.length <= 1 ? 1 : td.shape.slice(1).reduce((a, b) => a * b, 1);
+  if (f.column < 0 || f.column >= cols)
+    throw new Error(`${node.name}: field reference "${f.name}" is column ${f.column} of a value ` +
+                    `with ${cols} columns`);
+  if (cols === 1) return { ...td, shape: [rows] };
+  const pick = <T,>(src: ArrayLike<T>, out: { [i: number]: T }) => {
+    for (let r = 0; r < rows; r++) out[r] = src[r * cols + f.column]!;
+    return out;
+  };
+  const data = td.data instanceof Float64Array
+    ? pick(td.data, new Float64Array(rows)) as Float64Array
+    : pick(td.data as ArrayLike<string | null | boolean>, new Array(rows)) as TensorData['data'];
+  return { dtype: td.dtype, shape: [rows], data };
 }
 
 /**
@@ -343,7 +364,11 @@ function snapshotNode(
   resolved: ResolvedModel,
   limit: number,
 ): StepSnapshot {
-  const inputNames = [...new Set(expandNodeInputs(node.inputs ?? []))];
+  // A field reference's input is recorded as the value it names a column of,
+  // under that value's name, as the model's node (which the viewer reads)
+  // refers to it.
+  const extracted = new Map((resolved.fieldExtractions?.get(node) ?? []).map(f => [f.name, f.value]));
+  const inputNames = [...new Set(expandNodeInputs(node.inputs ?? []).map(n => extracted.get(n) ?? n))];
   const inputsBefore: Record<string, SerializedTensor> = {};
   for (const name of inputNames) {
     inputsBefore[name] = serializeTensor(namespace.get(name), limit);
@@ -685,10 +710,6 @@ function executeComposite(
       localNS.set(alias.to_name, td);
     }
   }
-
-  // Expand schema features into the local namespace so that name-keyed TakeSlots
-  // nodes (e.g. from ColumnTransformer) can resolve individual column names.
-  applyInputFeatures(resolved.model, localNS, N);
 
   // Execute internal nodes. Passing the recorder down captures nested
   // composites too, at whatever depth.

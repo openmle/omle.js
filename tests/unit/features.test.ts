@@ -1,7 +1,7 @@
 // An input's features (InputSpec.features), applied as omle-runtime applies them.
 
 import { describe, test, expect } from 'vitest';
-import { applyInputFeatures, featureValueNames } from '../../src/features.js';
+import { applyInputFeatures } from '../../src/features.js';
 import type { Feature, InputSpec, OMLEModel } from '../../src/ir.js';
 import type { TensorData } from '../../src/engine/ops.js';
 
@@ -67,14 +67,13 @@ describe('input features', () => {
     expect(out.data).toEqual(['b', 'a', 'other', 'other']);
   });
 
-  test('a matrix input is processed as a whole, each feature published too', () => {
+  test('a matrix input is processed as a whole; its features name columns, not values', () => {
     const X: InputSpec = { name: 'X', type: { dtype: 'FLOAT64', shape: [-1, 3] },
       features: [{ name: 'b', index: 1, missing_value_policy: 'MISSING_AS_VALUE',
                    missing_replacement_value: { double_value: 7 } }] } as InputSpec;
     const ns = run([X], { X: f64([1, NaN, 3], [1, 3]) });
     expect(Array.from(ns.get('X')!.data as Float64Array)).toEqual([1, 7, 3]);
-    expect(Array.from(ns.get('b')!.data as Float64Array)).toEqual([7]);
-    expect(featureValueNames({ inputs: [X] } as OMLEModel)).toEqual(['b']);
+    expect(ns.has('b')).toBe(false);
   });
 
   test('OUTLIER_AS_EXTREME clamps into an open interval', () => {

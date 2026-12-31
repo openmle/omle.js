@@ -20,7 +20,7 @@ function model(): Uint8Array {
   const offs = { name: 'category_offsets', tensor: { type: { dtype: 'INT64', shape: [2] },
                                                      int64_data: { values: [0, 2] } } };
   return encode({
-    metadata: { name: 'nulls', format_version: '0.6.0' },
+    metadata: { name: 'nulls', format_version: '0.7.0' },
     inputs: [{ name: 's', type: { dtype: 'STRING', shape: [-1] } }],
     outputs: [{ name: 'code' }, { name: 'onehot' }],
     nodes: [

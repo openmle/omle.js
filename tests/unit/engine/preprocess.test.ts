@@ -312,9 +312,9 @@ describe('executeTakeSlots', () => {
     expect(() => executeTakeSlots(take, ['X', 'X_f64'], ns, 1)).toThrow('unknown input "X"');
   });
 
-  test('reports an unknown named column', () => {
+  test('refuses names that resolve() did not turn into indices', () => {
     const take = node([{ name: 'names', strings: ['age'] }]);
-    expect(() => executeTakeSlots(take, ['X'], new Map(), 1)).toThrow('unknown column "age"');
+    expect(() => executeTakeSlots(take, ['X'], new Map(), 1)).toThrow('names were not resolved');
   });
 });
 
